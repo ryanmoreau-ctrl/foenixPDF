@@ -1,0 +1,41 @@
+# Native deps — per-machine, never share between macOS/Linux/Windows.
+node_modules/
+node_modules_*/
+
+# Build output & local conflict dirs
+dist/
+src-tauri/target/
+src-tauri/target */
+src-tauri/gen/
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Local sample drawings & test PDFs
+/*.pdf
+
+# Local notes
+list_of_items_to_fix.txt
+PROGRESS.md
+
+# Built installers & packages (rebuilt by CI on every release tag)
+installers-macos/
+installers-windows/
+installers-popos/*.deb
+installers-linux/pkg/
+installers-linux/src/
+installers-linux/*.pkg.tar.*
+installers-linux/*.log
+*.dmg
+*.deb
+*.msi
+*.exe
+*.AppImage
+*.pkg.tar.*
+
+# Vite temporary config bundles
+vite.config.ts.timestamp-*.mjs
+
+# PDFium shared libraries — fetched per platform by scripts/fetch-pdfium.sh
+src-tauri/pdfium/

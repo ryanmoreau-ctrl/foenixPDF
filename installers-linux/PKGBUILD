@@ -1,0 +1,99 @@
+# Maintainer: foenixPDF
+#
+# Pacman package for Omarchy (and any other Arch-based system). Omarchy 4.x is
+# `ID=omarchy ID_LIKE=arch`, so pacman is the native install path — the deb and
+# AppImage that `npx tauri build` also emits are not.
+#
+# This is a *local* PKGBUILD: it builds the checkout it sits inside rather than
+# fetching a tarball, because the project has no published source release. Run
+# it through `./install.sh`, or `makepkg -si` from this directory.
+
+pkgname=foenixpdf
+# Single source of truth for the version is package.json — tauri.conf.json reads
+# it from there too ("version": "../package.json"), so parse it rather than
+# keeping a third copy in step by hand.
+_projectdir="$(realpath "${startdir}/..")"
+pkgver="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${_projectdir}/package.json" | head -1)"
+pkgrel=1
+pkgdesc="High-performance PDF markup, measurement and collaboration editor for AEC workflows"
+arch=('x86_64' 'aarch64')
+license=('custom')
+
+# Runtime: the webview engine and its toolkit. webkit2gtk-4.1 (not -6.0) is what
+# Tauri v2 links against. hicolor-icon-theme owns the directories the icons land in.
+depends=('webkit2gtk-4.1' 'gtk3' 'hicolor-icon-theme' 'gsfonts')
+
+# Rust and Node are frequently managed per-user (rustup, mise, nvm, fnm) rather
+# than by pacman, and pulling in the repo package alongside one of those puts two
+# toolchains on the PATH. So depend on them only when the host has none.
+makedepends=()
+command -v cargo >/dev/null 2>&1 || makedepends+=('rust')
+command -v npm   >/dev/null 2>&1 || makedepends+=('nodejs' 'npm')
+
+# !lto  — makepkg's global LTO flags reach the C in `rusqlite = { bundled }`;
+#         the Rust side already does full LTO via [profile.release] in Cargo.toml.
+# !debug — [profile.release] sets strip = true, so there are no symbols to split
+#         into a -debug package.
+options=('!lto' '!debug')
+
+source=('foenixpdf.desktop')
+sha256sums=('SKIP')
+
+build() {
+  # rustup installs outside the default PATH; makepkg does not read the login
+  # shell's profile, so a rustup-only host needs this to find cargo at all.
+  # shellcheck source=/dev/null
+  [[ -f "$HOME/.cargo/env" ]] && source "$HOME/.cargo/env"
+
+  # Built in the checkout, not $srcdir: this reuses src-tauri/target, which
+  # matters because rusqlite is `bundled` (a cold build compiles SQLite from C
+  # and takes tens of minutes). The cost is that the tree is dirtied the same way
+  # a plain `npx tauri build` dirties it — dist/ and src-tauri/target/ only, both
+  # already in .gitignore.
+  cd "$_projectdir"
+
+  # ci, not install: package-lock.json carries every platform's optional native
+  # binary (@tauri-apps/cli-*, @esbuild/*, @rollup/rollup-*) and each host has to
+  # resolve its own — see AGENTS.md. Needs network on first run.
+  npm ci
+
+  # PDFium, the page renderer — a shared library shipped beside the binary
+  # (src-tauri/src/render.rs). Needs network on first run, like npm ci.
+  scripts/fetch-pdfium.sh
+
+  # --no-bundle: makepkg is the bundler here. Skipping deb/AppImage/rpm also drops
+  # the need for librsvg's icon conversion and for patchelf/linuxdeploy.
+  npx tauri build --no-bundle
+}
+
+package() {
+  cd "$_projectdir"
+
+  install -Dm755 src-tauri/target/release/foenixpdf "$pkgdir/usr/bin/foenixpdf"
+
+  # render.rs looks for the library at ../lib/foenixpdf/ relative to the binary
+  install -Dm755 src-tauri/pdfium/bundle/libpdfium.so "$pkgdir/usr/lib/foenixpdf/libpdfium.so"
+  # PDFium's BSD licence and those of the code compiled into it travel with it
+  install -Dm644 THIRD_PARTY_NOTICES.txt "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_NOTICES.txt"
+
+  # Registers the PDF association (MimeType=application/pdf) without claiming the
+  # default handler — pacman's desktop-file-utils hook updates the database, and
+  # `xdg-mime default foenixpdf.desktop application/pdf` is the opt-in.
+  install -Dm644 "$srcdir/foenixpdf.desktop" \
+    "$pkgdir/usr/share/applications/foenixpdf.desktop"
+
+  # 128x128@2x.png is a 256px icon under Tauri's macOS-flavoured name; hicolor
+  # wants it in 256x256, so the map is spelled out rather than derived.
+  local -A _icons=(
+    [32x32]='32x32.png'
+    [64x64]='64x64.png'
+    [128x128]='128x128.png'
+    [256x256]='128x128@2x.png'
+    [512x512]='512x512.png'
+  )
+  local _dir
+  for _dir in "${!_icons[@]}"; do
+    install -Dm644 "src-tauri/icons/${_icons[$_dir]}" \
+      "$pkgdir/usr/share/icons/hicolor/${_dir}/apps/foenixpdf.png"
+  done
+}

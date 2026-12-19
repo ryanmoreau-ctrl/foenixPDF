@@ -1,0 +1,19 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=foenixPDF
+GenericName=PDF Editor
+Comment=High-performance PDF markup, measurement and collaboration editor for AEC workflows
+Exec=foenixpdf %F
+TryExec=foenixpdf
+Icon=foenixpdf
+Terminal=false
+Categories=Office;Viewer;
+Keywords=PDF;markup;annotate;measure;takeoff;drawing;
+MimeType=application/pdf;
+StartupNotify=true
+# Tauri/tao derive the Wayland app_id and X11 WM_CLASS from the binary name, so
+# this is `foenixpdf`, not the productName. If Hyprland ever shows the window
+# ungrouped or without its icon, check `hyprctl clients -j` and match this to
+# whatever `class` it reports.
+StartupWMClass=foenixpdf

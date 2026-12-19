@@ -1,0 +1,111 @@
+[package]
+name = "foenixpdf"
+version = "0.2.20"
+description = "foenixPDF - High-performance AEC PDF markup, measurement & collaboration editor"
+authors = ["foenixPDF"]
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "foenixpdf_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+serde_json = "1"
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-shell = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+lopdf = "0.36"
+# Already in the tree via lopdf. Taken directly so content streams can be
+# compressed at the default level rather than lopdf's `Stream::compress`, which
+# is hard-wired to `Compression::best` — see `pdf::content_stream`.
+flate2 = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Markup text in installed fonts. fontdb finds them (the same families the web
+# view draws with), ttf-parser reads metrics and the character map, and
+# subsetter cuts each face down to the glyphs a document uses before it is
+# embedded — see fonts.rs.
+fontdb = "0.23"
+ttf-parser = "0.25"
+subsetter = { version = "0.2", default-features = false, features = ["variable-fonts"] }
+# OS clipboard. WebKitGTK will not hand one to the web view (see clipboard.rs);
+# wayland-data-control covers a Wayland session, where X11 selections are absent.
+arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
+# Page rasterisation for the viewport — see render.rs. The library itself is a
+# shared object fetched by scripts/fetch-pdfium.sh and shipped beside the app.
+pdfium-render = { version = "0.9.4", default-features = false, features = ["pdfium_latest"] }
+# Markdown → a clean-typeset page for "Convert to PDF" (markdown.rs): the
+# CommonMark/GFM parser, plus fenced-code highlighting in GitHub's colours.
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
+syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
+regex = "1"
+# Pure-Rust ISO 32000 PKCS#7 digital signing/verification + PKCS#12 keystore (security.rs).
+rsa = { version = "0.9", features = ["sha2", "pem"] }
+sha2 = "0.10"
+sha1 = "0.10"
+p12-keystore = "0.2"
+rand_08 = { package = "rand", version = "0.8" }
+# Pure-Rust CCITT Group 3 / Group 4 fax decoder for scanned engineering drawings (color.rs / optimize.rs).
+fax = "0.2"
+
+# Windows and Linux will happily launch a second copy of the app for every file
+# double-clicked; macOS already routes those to the running bundle as an Apple
+# Event (`RunEvent::Opened`), so the plugin is only wanted on the other two.
+#
+# Vendored rather than taken from crates.io: 2.4.3's Windows backend loses a
+# startup race and boots a second instance anyway, which is the whole thing this
+# dependency is here to prevent. See vendor/tauri-plugin-single-instance/PATCHES.md
+# — drop the fork and come back to the registry once upstream fixes it.
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+tauri-plugin-single-instance = { path = "vendor/tauri-plugin-single-instance" }
+
+# Native macOS screen colour sampler (`NSColorSampler`) — WKWebView does not
+# expose the web EyeDropper API, and AppKit's sampler picks anywhere on screen
+# through the system service without needing Screen Recording permission.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSColor", "NSColorSampler", "NSColorSpace", "block2", "objc2-core-foundation"] }
+block2 = "0.6"
+
+# Native Linux screen colour sampler via XDG Desktop Portal Screenshot.PickColor (eyedropper.rs).
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["blocking-api"] }
+
+# Native Windows OCR (WinRT Windows.Media.Ocr) and native Win32 printer enumeration/spooling.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Printing",
+  "Win32_Storage_Xps",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+  "Media_Ocr",
+  "Graphics_Imaging",
+  "Storage_Streams",
+  "Foundation",
+  "Foundation_Collections",
+  "Globalization",
+] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true
+
+# `tauri dev` builds this crate *and* its dependencies unoptimized, and the PDF
+# engine is nearly all dependency code: lopdf parsing a 42MB, 296-page drawing
+# set at opt-level 0 turns a sub-second erase into a visible stall. Optimising
+# dependencies only keeps our own crate quick to rebuild and debuggable, since
+# lopdf is not what anyone steps through.
+[profile.dev.package."*"]
+opt-level = 3
