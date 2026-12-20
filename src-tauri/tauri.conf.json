@@ -40,7 +40,7 @@
         ],
         "mimeType": "application/pdf",
         "role": "Editor",
-        "rank": "Alternate"
+        "rank": "Default"
       }
     ],
     "icon": [
@@ -51,7 +51,11 @@
       "icons/icon.ico"
     ],
     "macOS": {
-      "signingIdentity": "-"
+      "signingIdentity": "-",
+      "infoPlist": "Info.plist",
+      "files": {
+        "Resources/pdf-document.icns": "icons/pdf-document.icns"
+      }
     },
     "linux": {
       "deb": {
