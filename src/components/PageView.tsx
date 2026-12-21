@@ -93,7 +93,7 @@ import { inkPath, inkShouldAppend } from "../core/ink";
 import { flattenMarkups, flattenPrompt } from "../core/flatten";
 import { askConfirm, askText } from "../core/ask";
 import { applyDocumentRedactions, changeSelectionCase, createDynamicLegendOnPage, fitSelectionToText, flipSelection, openPath } from "../core/actions";
-import { arrangeCapabilities } from "../core/arrange";
+import { arrangeCapabilities, promoteSelectionPrimary } from "../core/arrange";
 import { caseText, hasCaseText, nextCase, TEXT_CASES } from "../core/textCase";
 import { markupText } from "../core/pasteText";
 import { useContentEdit } from "./ContentEditLayer";
@@ -139,6 +139,8 @@ interface Gesture {
   rightButton?: boolean;
   /** Shift+press on markup(s) already selected: deselect them if the press turns out a click. */
   shiftToggle?: string[];
+  /** Plain press on an already-selected secondary markup/group: promote it to primary anchor on click (not drag). */
+  makePrimary?: string[];
   /** Initial padded and unpadded boxes when resizing or rotating a whole group. */
   groupBox?: BBox;
   groupGeom?: BBox;
@@ -2263,6 +2265,7 @@ function PageViewImpl({
         const hitGroup = groupMembers(doc.markups, hit.groupId, visible);
         const unitIds = hitGroup.length >= 2 ? hitGroup.map((x) => x.id) : [hit.id];
         let shiftToggle: string[] | undefined;
+        let makePrimary: string[] | undefined;
         let sel: string[];
         if (e.altKey) {
           if (e.shiftKey) {
@@ -2291,11 +2294,20 @@ function PageViewImpl({
           }
         } else if (selection.includes(hit.id)) {
           sel = selection;
+          if (!(e.ctrlKey || e.metaKey) && promoteSelectionPrimary(doc.markups, selection, unitIds) !== selection) {
+            makePrimary = unitIds;
+          }
         } else {
           sel = unitIds;
           if (hitGroup.length >= 2) {
             setStatus(`Group (${hitGroup.length} markups) — Tab or ${ALT_KEY}+click to select inside`);
           }
+        }
+        if (makePrimary && hit.locked) {
+          const promoted = promoteSelectionPrimary(doc.markups, sel, makePrimary);
+          store.setSelection(promoted);
+          setStatus("Primary alignment anchor set (gold outline) — click an Alignment tool to align other markups to it");
+          return;
         }
         store.setSelection(sel);
         if (hit.type === "flag") useAppStore.getState().setSelectedFlagId(hit.id);
@@ -2366,6 +2378,7 @@ function PageViewImpl({
           copied,
           calloutBoxOnly,
           shiftToggle,
+          makePrimary,
           client: { x: e.clientX, y: e.clientY },
         };
         setGesture(g);
@@ -3145,6 +3158,21 @@ function PageViewImpl({
         store.setSelection(useDocStore.getState().selection.filter((x) => !drop.has(x)));
         return;
       }
+      if (g.makePrimary && !g.copied && !travelled(g, e)) {
+        // Plain click on an already-selected secondary markup/group: make it the
+        // primary (gold) alignment & sizing anchor without dropping the selection.
+        cancelAnimationFrame(dragRaf.current);
+        dragRaf.current = 0;
+        dragRef.current = null;
+        setDragPreview(null);
+        const curSel = useDocStore.getState().selection;
+        const nextSel = promoteSelectionPrimary(doc.markups, curSel, g.makePrimary);
+        if (nextSel !== curSel) {
+          store.setSelection(nextSel);
+          setStatus("Primary alignment anchor set (gold outline) — click an Alignment tool to align other markups to it");
+        }
+        return;
+      }
       flushDrag();
       if ((g.moved || g.copied) && g.before) store.commitGesture(doc.id, g.before);
       return;
@@ -3170,10 +3198,12 @@ function PageViewImpl({
         const ids = marqueeSelectIds(pageMarkups, rect, mode);
         const next = e.shiftKey ? [...new Set([...selection, ...ids])] : ids;
         store.setSelection(next);
+        const unitCount = arrangeCapabilities(doc.markups, next).unitCount;
         setStatus(
           ids.length === 0
             ? `${mode === "window" ? "Window" : "Crossing"} select — nothing ${mode === "window" ? "fully inside" : "touched"}`
-            : `${mode === "window" ? "Window" : "Crossing"} select — ${ids.length} markup${ids.length === 1 ? "" : "s"} selected`,
+            : `${mode === "window" ? "Window" : "Crossing"} select — ${ids.length} markup${ids.length === 1 ? "" : "s"} selected` +
+                (unitCount >= 2 ? " · click any selected markup to set it as the gold alignment anchor" : ""),
         );
       }
       return;
@@ -3612,6 +3642,8 @@ function PageViewImpl({
     const targets = curSel.includes(m.id) ? curSel : [m.id];
     const targetSet = new Set(targets);
     const arrangeCaps = arrangeCapabilities(doc.markups, targets);
+    const promotedFromHit = promoteSelectionPrimary(doc.markups, targets, [m.id]);
+    const hitIsPrimary = arrangeCaps.unitCount >= 2 && promotedFromHit === targets;
     // Document order, because that is the z-order Tool Chest copies come back in.
     const chestTargets = doc.markups.filter((x) => targetSet.has(x.id));
     const allLocked = chestTargets.length > 0 && chestTargets.every((x) => x.locked);
@@ -3659,6 +3691,20 @@ function PageViewImpl({
         label: "Alignment",
         disabled: targets.length === 0,
         submenu: [
+          ...(arrangeCaps.unitCount >= 2
+            ? [
+                {
+                  label: hitIsPrimary ? "Primary Alignment Anchor" : "Set as Primary Alignment Anchor",
+                  checked: hitIsPrimary,
+                  disabled: hitIsPrimary,
+                  onClick: () => {
+                    store.setSelection(promotedFromHit);
+                    setStatus("Primary alignment anchor set (gold outline) — click an Alignment tool to align other markups to it");
+                  },
+                },
+                { separator: true, label: "" },
+              ]
+            : []),
           { label: "Align Left", shortcut: "Ctrl+Alt+L", disabled: !arrangeCaps.canAlign, onClick: () => store.alignSelection("left") },
           { label: "Align Top", shortcut: "Ctrl+Alt+T", disabled: !arrangeCaps.canAlign, onClick: () => store.alignSelection("top") },
           { label: "Align Right", shortcut: "Ctrl+Alt+R", disabled: !arrangeCaps.canAlign, onClick: () => store.alignSelection("right") },

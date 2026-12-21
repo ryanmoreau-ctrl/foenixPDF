@@ -155,6 +155,31 @@ export function arrangeCapabilities(markups: readonly Markup[], selectedIds: rea
 }
 
 /**
+ * Promote the selected unit (single markup or whole group) containing
+ * `targetIds` to the front of `selection` so it becomes the primary alignment
+ * & sizing anchor (`units[0]`), keeping every other selected ID in place.
+ *
+ * Returns `selection` unchanged when fewer than 2 units are selected or the
+ * target unit is already primary.
+ */
+export function promoteSelectionPrimary(
+  markups: readonly Markup[],
+  selection: readonly string[],
+  targetIds: readonly string[],
+): string[] {
+  if (selection.length < 2 || targetIds.length === 0) return selection as string[];
+  const units = selectedArrangeUnits(markups, selection);
+  if (units.length < 2) return selection as string[];
+  const want = new Set(targetIds);
+  const idx = units.findIndex((u) => u.members.some((m) => want.has(m.id)));
+  if (idx <= 0) return selection as string[];
+  const frontIds = new Set(units[idx].members.map((m) => m.id));
+  const front = selection.filter((id) => frontIds.has(id));
+  const rest = selection.filter((id) => !frontIds.has(id));
+  return [...front, ...rest];
+}
+
+/**
  * Align selected markups (or whole groups) relative to the **primary**
  * (first-selected) unit on each page. Secondary units move; the primary anchor
  * stays fixed (and may even be locked so unlocked markups can align to it).

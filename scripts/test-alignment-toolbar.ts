@@ -10,6 +10,7 @@ import {
   centerMarkupsInDocument,
   distributeMarkups,
   matchMarkupSize,
+  promoteSelectionPrimary,
   selectedArrangeUnits,
 } from "../src/core/arrange";
 import {
@@ -344,4 +345,46 @@ test("arrangeCapabilities accurately reflects selection preconditions", () => {
     canDistribute: false,
     canFlip: true,
   });
+});
+
+test("promoteSelectionPrimary switches the primary alignment/sizing anchor cleanly", () => {
+  const a = rectMarkup("a", 100, 100, 50, 40);
+  const b = rectMarkup("b", 260, 180, 90, 60);
+  const c = rectMarkup("c", 420, 40, 30, 20);
+  const all = [a, b, c];
+
+  // Clicking secondary `b` promotes it to index 0 without losing `a` or `c`
+  const sel0 = ["a", "b", "c"];
+  const selB = promoteSelectionPrimary(all, sel0, ["b"]);
+  assert.deepEqual(selB, ["b", "a", "c"]);
+
+  // Align Left now aligns `a` and `c` to `b`'s left edge (x=260), keeping `b` pinned
+  const aligned = alignMarkups(all, selB, "left");
+  approx(drawnGeomBBox(aligned[0]).minX, 260);
+  approx(drawnGeomBBox(aligned[1]).minX, 260);
+  approx(drawnGeomBBox(aligned[2]).minX, 260);
+
+  // Clicking the already-primary item is a no-op (returns same array ref)
+  assert.equal(promoteSelectionPrimary(all, selB, ["b"]), selB);
+
+  // Promoting a locked secondary markup works so unlocked markups can align to it
+  const lockedC = rectMarkup("c", 420, 40, 30, 20, { locked: true });
+  const selC = promoteSelectionPrimary([a, b, lockedC], ["a", "b", "c"], ["c"]);
+  assert.deepEqual(selC, ["c", "a", "b"]);
+  const alignedToLocked = alignMarkups([a, b, lockedC], selC, "left");
+  approx(drawnGeomBBox(alignedToLocked[0]).minX, 420);
+  approx(drawnGeomBBox(alignedToLocked[1]).minX, 420);
+  approx(drawnGeomBBox(alignedToLocked[2]).minX, 420);
+
+  // Promoting a secondary whole group (clicking any of its members) moves the whole group to front
+  const g1 = rectMarkup("g1", 300, 100, 20, 20, { groupId: "grp" });
+  const g2 = rectMarkup("g2", 340, 100, 20, 20, { groupId: "grp" });
+  const selGrp = promoteSelectionPrimary([a, g1, g2], ["a", "g1", "g2"], ["g2"]);
+  assert.deepEqual(selGrp, ["g1", "g2", "a"]);
+  // Clicking another member of the already-primary group is a no-op
+  assert.equal(promoteSelectionPrimary([a, g1, g2], selGrp, ["g1"]), selGrp);
+
+  // Single unit (single markup or single whole group) is a no-op
+  const loneGrp = ["g1", "g2"];
+  assert.equal(promoteSelectionPrimary([g1, g2], loneGrp, ["g2"]), loneGrp);
 });

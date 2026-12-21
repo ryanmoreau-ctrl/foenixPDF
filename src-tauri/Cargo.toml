@@ -1,6 +1,6 @@
 [package]
 name = "foenixpdf"
-version = "0.2.22"
+version = "0.2.23"
 description = "foenixPDF - High-performance AEC PDF markup, measurement & collaboration editor"
 authors = ["foenixPDF"]
 edition = "2021"
