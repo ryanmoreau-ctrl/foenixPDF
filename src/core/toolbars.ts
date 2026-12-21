@@ -110,6 +110,21 @@ export type CommandId =
   | "flag-action"
   | "flag-properties"
   | "flag-delete"
+  // Alignment
+  | "align-left"
+  | "align-top"
+  | "align-right"
+  | "align-bottom"
+  | "align-center"
+  | "align-middle"
+  | "center-in-document"
+  | "align-width"
+  | "align-height"
+  | "align-size"
+  | "distribute-horizontal"
+  | "distribute-vertical"
+  | "flip-horizontal"
+  | "flip-vertical"
   // Tools & document
   | "page-scales"
   | "color-processing"
@@ -244,6 +259,21 @@ export const COMMANDS: CommandDef[] = [
   { id: "flag-properties", label: "Flag Properties", icon: "flag-props", needs: "doc" },
   { id: "flag-delete", label: "Delete Flag", icon: "flag-delete", needs: "doc" },
 
+  { id: "align-left", label: "Align Left", icon: "align-left", shortcut: "Ctrl+Alt+L", needs: "selection" },
+  { id: "align-top", label: "Align Top", icon: "align-top", shortcut: "Ctrl+Alt+T", needs: "selection" },
+  { id: "align-right", label: "Align Right", icon: "align-right", shortcut: "Ctrl+Alt+R", needs: "selection" },
+  { id: "align-bottom", label: "Align Bottom", icon: "align-bottom", shortcut: "Ctrl+Alt+B", needs: "selection" },
+  { id: "align-center", label: "Align Center", icon: "align-center", shortcut: "Ctrl+Alt+E", needs: "selection" },
+  { id: "align-middle", label: "Align Middle", icon: "align-middle", shortcut: "Ctrl+Alt+M", needs: "selection" },
+  { id: "center-in-document", label: "Center in Document", icon: "center-in-document", needs: "selection" },
+  { id: "align-width", label: "Align Width", icon: "align-width", needs: "selection" },
+  { id: "align-height", label: "Align Height", icon: "align-height", needs: "selection" },
+  { id: "align-size", label: "Align Size", icon: "align-size", needs: "selection" },
+  { id: "distribute-horizontal", label: "Distribute Horizontally", icon: "distribute-horizontal", needs: "selection" },
+  { id: "distribute-vertical", label: "Distribute Vertically", icon: "distribute-vertical", needs: "selection" },
+  { id: "flip-horizontal", label: "Flip Horizontal", icon: "flip-horizontal", shortcut: "Ctrl+Alt+H", needs: "selection" },
+  { id: "flip-vertical", label: "Flip Vertical", icon: "flip-vertical", shortcut: "Ctrl+Alt+V", needs: "selection" },
+
   { id: "page-scales", label: "Set Scale", icon: "page-scales", needs: "doc" },
   { id: "color-processing", label: "Color Processing", icon: "palette", needs: "doc" },
   { id: "compare", label: "Compare Documents", icon: "compare" },
@@ -288,6 +318,25 @@ export const COMMAND_GROUPS: { group: string; ids: CommandId[] }[] = [
   { group: "Layout & Splits", ids: ["view-single", "view-continuous", "view-facing", "split-vertical", "split-horizontal", "split-swap", "split-equal", "split-none", "sync-document", "sync-page"] },
   { group: "Panels", ids: ["panel-thumbnails", "panel-bookmarks", "panel-flags", "panel-toolchest", "panel-layers", "panel-properties", "panel-scale", "panel-search", "panel-files", "panel-content", "panel-spaces", "panel-sets", "panel-forms", "panel-studio", "markups-list"] },
   { group: "Flags", ids: ["flag-add", "flag-action", "flag-properties", "flag-delete"] },
+  {
+    group: "Alignment",
+    ids: [
+      "align-left",
+      "align-top",
+      "align-right",
+      "align-bottom",
+      "align-center",
+      "align-middle",
+      "center-in-document",
+      "align-width",
+      "align-height",
+      "align-size",
+      "distribute-horizontal",
+      "distribute-vertical",
+      "flip-horizontal",
+      "flip-vertical",
+    ],
+  },
   { group: "Sketch to Scale", ids: ["sketch-line", "sketch-polyline", "sketch-polygon", "sketch-rectangle", "sketch-ellipse", "sketch-dims"] },
   { group: "Document & Output", ids: ["page-scales", "color-processing", "compare", "overlay", "flatten", "unflatten", "apply-redactions", "automark", "batch-link", "optimize", "security", "macros", "import-hatch", "export-csv", "export-xml", "export-json", "export-xlsx", "export-pdf-summary", "quantity-link", "measure-labels", "workspace-dark-mode", "theme-cycle", "customize-toolbars"] },
 ];
@@ -400,6 +449,29 @@ export const BUILTIN_TOOLBARS: ToolbarDef[] = [
       cmd("sketch-ellipse"),
       cmd("sketch-dims"),
       { kind: "control", control: "sketch-scale" },
+    ],
+  },
+  {
+    id: "alignment",
+    label: "Alignment",
+    items: [
+      cmd("align-left"),
+      cmd("align-top"),
+      cmd("align-right"),
+      cmd("align-bottom"),
+      cmd("align-center"),
+      cmd("align-middle"),
+      cmd("center-in-document"),
+      { kind: "sep" },
+      cmd("align-width"),
+      cmd("align-height"),
+      cmd("align-size"),
+      { kind: "sep" },
+      cmd("distribute-horizontal"),
+      cmd("distribute-vertical"),
+      { kind: "sep" },
+      cmd("flip-horizontal"),
+      cmd("flip-vertical"),
     ],
   },
   {

@@ -6,11 +6,13 @@ import {
   applyDocumentRedactions,
   closeDocumentInteractive,
   exportMarkupsList,
+  flipSelection,
   importPatFile,
   openFilesInteractive,
   printActiveDocument,
   saveActiveDocument,
 } from "../core/actions";
+import { arrangeCapabilities } from "../core/arrange";
 import { pasteFromOs } from "../core/clipboard";
 import { flattenAllInteractive } from "../core/flatten";
 import { navigateDelta } from "./Viewport";
@@ -428,6 +430,118 @@ export function Icon({ name, size = 16 }: { name: string; size?: number }) {
         </svg>
       );
 
+    // --- alignment toolbar (edges, centers, document center, size, distribute, flip) ---
+    case "align-left":
+      return (
+        <svg {...s}>
+          <path d="M2.5 2v12" />
+          <rect x="4.8" y="3.2" width="8.7" height="3.4" rx="0.6" />
+          <rect x="4.8" y="9.4" width="5.7" height="3.4" rx="0.6" />
+        </svg>
+      );
+    case "align-right":
+      return (
+        <svg {...s}>
+          <path d="M13.5 2v12" />
+          <rect x="2.5" y="3.2" width="8.7" height="3.4" rx="0.6" />
+          <rect x="5.5" y="9.4" width="5.7" height="3.4" rx="0.6" />
+        </svg>
+      );
+    case "align-top":
+      return (
+        <svg {...s}>
+          <path d="M2 2.5h12" />
+          <rect x="3.2" y="4.8" width="3.4" height="8.7" rx="0.6" />
+          <rect x="9.4" y="4.8" width="3.4" height="5.7" rx="0.6" />
+        </svg>
+      );
+    case "align-bottom":
+      return (
+        <svg {...s}>
+          <path d="M2 13.5h12" />
+          <rect x="3.2" y="2.5" width="3.4" height="8.7" rx="0.6" />
+          <rect x="9.4" y="5.5" width="3.4" height="5.7" rx="0.6" />
+        </svg>
+      );
+    case "align-center":
+      return (
+        <svg {...s}>
+          <path d="M8 1.5v2M8 7v2M8 12.5v2" />
+          <rect x="2.5" y="3.5" width="11" height="3.4" rx="0.6" />
+          <rect x="4.5" y="9.1" width="7" height="3.4" rx="0.6" />
+        </svg>
+      );
+    case "align-middle":
+      return (
+        <svg {...s}>
+          <path d="M1.5 8h2M7 8h2M12.5 8h2" />
+          <rect x="3.5" y="2.5" width="3.4" height="11" rx="0.6" />
+          <rect x="9.1" y="4.5" width="3.4" height="7" rx="0.6" />
+        </svg>
+      );
+    case "center-in-document":
+      return (
+        <svg {...s}>
+          <rect x="2.5" y="1.5" width="11" height="13" rx="1" />
+          <rect x="5.8" y="5.8" width="4.4" height="4.4" rx="0.5" fill="currentColor" fillOpacity={0.22} />
+          <path d="M8 1.5v2.3M8 12.2v2.3M2.5 8h1.7M11.8 8h1.7" strokeWidth={1.15} />
+        </svg>
+      );
+    case "align-width":
+      return (
+        <svg {...s}>
+          <path d="M2.5 4h11M4.2 2.4L2.5 4l1.7 1.6M11.8 2.4L13.5 4l-1.7 1.6" />
+          <rect x="2.5" y="7.4" width="11" height="2.4" rx="0.5" />
+          <rect x="2.5" y="11.6" width="11" height="2.4" rx="0.5" />
+        </svg>
+      );
+    case "align-height":
+      return (
+        <svg {...s}>
+          <path d="M4 2.5v11M2.4 4.2L4 2.5l1.6 1.7M2.4 11.8L4 13.5l1.6-1.7" />
+          <rect x="7.4" y="2.5" width="2.4" height="11" rx="0.5" />
+          <rect x="11.6" y="2.5" width="2.4" height="11" rx="0.5" />
+        </svg>
+      );
+    case "align-size":
+      return (
+        <svg {...s}>
+          <path d="M6 3h7.5M7.4 1.7L6 3l1.4 1.3M12.1 1.7L13.5 3l-1.4 1.3" strokeWidth={1.2} />
+          <path d="M3 6v7.5M1.7 7.4L3 6l1.3 1.4M1.7 12.1L3 13.5l1.3-1.4" strokeWidth={1.2} />
+          <rect x="6.3" y="6.3" width="7.2" height="7.2" rx="0.8" />
+        </svg>
+      );
+    case "distribute-horizontal":
+      return (
+        <svg {...s}>
+          <path d="M2.2 2v12M13.8 2v12" />
+          <rect x="6.2" y="3.5" width="3.6" height="9" rx="0.6" />
+        </svg>
+      );
+    case "distribute-vertical":
+      return (
+        <svg {...s}>
+          <path d="M2 2.2h12M2 13.8h12" />
+          <rect x="3.5" y="6.2" width="9" height="3.6" rx="0.6" />
+        </svg>
+      );
+    case "flip-horizontal":
+      return (
+        <svg {...s}>
+          <path d="M8 1.5v13" strokeDasharray="1.8 1.6" strokeWidth={1.2} />
+          <path d="M6 3.5L2 12h4z" fill="currentColor" fillOpacity={0.28} />
+          <path d="M10 3.5L14 12h-4z" />
+        </svg>
+      );
+    case "flip-vertical":
+      return (
+        <svg {...s}>
+          <path d="M1.5 8h13" strokeDasharray="1.8 1.6" strokeWidth={1.2} />
+          <path d="M3.5 6L12 2v4z" fill="currentColor" fillOpacity={0.28} />
+          <path d="M3.5 10L12 14v-4z" />
+        </svg>
+      );
+
     // --- builder-only glyphs (never rendered on the bar itself) ---
     case "separator":
       return <svg {...s}><path d="M8 2v12" /></svg>;
@@ -563,10 +677,16 @@ export const Toolbar = React.memo(function Toolbar() {
           hasClipboard,
           selectedMarkup: undefined as Markup | undefined,
           activeFlagKind: null as "linked" | "unlinked" | null,
+          canAlign: false,
+          canCenterInDoc: false,
+          canMatchSize: false,
+          canDistribute: false,
+          canFlip: false,
         };
       }
       const selectedMarkup = sel.length > 0 ? d.markups.find((m) => sel.includes(m.id)) : undefined;
       const flag = sel.length > 0 || app.selectedFlagId ? resolveSelectedFlag(d, sel, app.selectedFlagId) : null;
+      const caps = sel.length > 0 ? arrangeCapabilities(d.markups, sel) : null;
       return {
         doc: {
           id: d.id,
@@ -579,10 +699,26 @@ export const Toolbar = React.memo(function Toolbar() {
         hasClipboard,
         selectedMarkup,
         activeFlagKind: flag ? flag.kind : null,
+        canAlign: caps?.canAlign ?? false,
+        canCenterInDoc: caps?.canCenterInDoc ?? false,
+        canMatchSize: caps?.canMatchSize ?? false,
+        canDistribute: caps?.canDistribute ?? false,
+        canFlip: caps?.canFlip ?? false,
       };
     }),
   );
-  const { doc, selection, hasClipboard, selectedMarkup, activeFlagKind } = docSlice;
+  const {
+    doc,
+    selection,
+    hasClipboard,
+    selectedMarkup,
+    activeFlagKind,
+    canAlign,
+    canCenterInDoc,
+    canMatchSize,
+    canDistribute,
+    canFlip,
+  } = docSlice;
 
   const activePage = doc && app.activePaneDocId === doc.id ? app.activePanePage : doc?.currentPage ?? 0;
   const pageCal = doc ? calibrationForPage(doc.calibrations, activePage) : undefined;
@@ -983,6 +1119,22 @@ export const Toolbar = React.memo(function Toolbar() {
       case "flag-properties": openFlagProperties(); return;
       case "flag-delete": deleteSelectedFlag(); return;
 
+      // Alignment
+      case "align-left": docStore.alignSelection("left"); return;
+      case "align-top": docStore.alignSelection("top"); return;
+      case "align-right": docStore.alignSelection("right"); return;
+      case "align-bottom": docStore.alignSelection("bottom"); return;
+      case "align-center": docStore.alignSelection("center"); return;
+      case "align-middle": docStore.alignSelection("middle"); return;
+      case "center-in-document": docStore.centerSelectionInDocument(); return;
+      case "align-width": docStore.matchSelectionSize("width"); return;
+      case "align-height": docStore.matchSelectionSize("height"); return;
+      case "align-size": docStore.matchSelectionSize("both"); return;
+      case "distribute-horizontal": docStore.distributeSelection("horizontal"); return;
+      case "distribute-vertical": docStore.distributeSelection("vertical"); return;
+      case "flip-horizontal": flipSelection("h"); return;
+      case "flip-vertical": flipSelection("v"); return;
+
       // Document & output
       case "page-scales": openSetScaleDialog(); return;
       case "color-processing": app.openDialog("colorProcessing"); return;
@@ -1072,7 +1224,18 @@ export const Toolbar = React.memo(function Toolbar() {
           (splitFull && (it.command === "split-vertical" || it.command === "split-horizontal")) ||
           (it.command === "sketch-dims" && !dimsTarget) ||
           (it.command === "flag-action" && activeFlagKind !== "unlinked") ||
-          ((it.command === "flag-properties" || it.command === "flag-delete") && !activeFlagKind);
+          ((it.command === "flag-properties" || it.command === "flag-delete") && !activeFlagKind) ||
+          ((it.command === "align-left" ||
+            it.command === "align-top" ||
+            it.command === "align-right" ||
+            it.command === "align-bottom" ||
+            it.command === "align-center" ||
+            it.command === "align-middle") &&
+            !canAlign) ||
+          (it.command === "center-in-document" && !canCenterInDoc) ||
+          ((it.command === "align-width" || it.command === "align-height" || it.command === "align-size") && !canMatchSize) ||
+          ((it.command === "distribute-horizontal" || it.command === "distribute-vertical") && !canDistribute) ||
+          ((it.command === "flip-horizontal" || it.command === "flip-vertical") && !canFlip);
         return (
           <button
             key={`c${it.command}${i}`}

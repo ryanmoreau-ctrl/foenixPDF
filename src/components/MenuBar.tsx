@@ -7,11 +7,13 @@ import {
   convertFilesInteractive,
   createDynamicLegendOnPage,
   exportMarkupsList,
+  flipSelection,
   importPatFile,
   openFilesInteractive,
   printActiveDocument,
   saveActiveDocument,
 } from "../core/actions";
+import { arrangeCapabilities } from "../core/arrange";
 import { navigateDelta } from "./Viewport";
 import { removeOcr } from "../core/ocr";
 import { pasteFromOs } from "../core/clipboard";
@@ -51,6 +53,8 @@ const SHORTCUTS = `Ctrl+N New PDF · Ctrl+O Open · Ctrl+S Save · Ctrl+P Print
 Ctrl+Z Undo · Ctrl+Shift+Z Redo
 Ctrl+C/X/V Cut/Copy/Paste · Ctrl+D Duplicate
 Ctrl+G Group · Ctrl+Shift+G Ungroup · Tab / ${ALT_KEY}+click Select inside group
+Ctrl+Alt+L/T/R/B/E/M Align Left/Top/Right/Bottom/Center/Middle (to primary)
+Ctrl+Alt+H / Ctrl+Alt+V (or Alt+Shift+H/V) Flip Horizontal / Vertical
 Ctrl+A Select all on page · Ctrl+F Search
 Ctrl+Shift+F Fit text box / callout to its text
 Shift+F3 Change case: ALL CAPS → lowercase → Sentence case
@@ -137,6 +141,7 @@ function MenuDropdown({ label, onClose }: { label: string; onClose: () => void }
   const hasSel = (docStore.selection?.length ?? 0) > 0;
   const canGroup = !!doc && canGroupSelection(doc.markups, docStore.selection);
   const canUngroup = !!doc && canUngroupSelection(doc.markups, docStore.selection);
+  const arrangeCaps = doc && hasSel ? arrangeCapabilities(doc.markups, docStore.selection) : null;
   const dimsTarget = doc ? sketchDimsTarget(doc.markups, docStore.selection) : null;
 
   const menus: MenuDef[] = [
@@ -202,24 +207,32 @@ function MenuDropdown({ label, onClose }: { label: string; onClose: () => void }
         { label: "Group", shortcut: "Ctrl+G", disabled: !canGroup, action: () => docStore.groupSelection() },
         { label: "Ungroup", shortcut: "Ctrl+Shift+G", disabled: !canUngroup, action: () => docStore.ungroupSelection() },
         {
-          label: "Arrange",
+          label: "Alignment",
           disabled: !hasSel,
           submenu: [
-            { label: "Align Left", disabled: docStore.selection.length < 2, action: () => docStore.alignSelection("left") },
-            { label: "Align Center", disabled: docStore.selection.length < 2, action: () => docStore.alignSelection("center") },
-            { label: "Align Right", disabled: docStore.selection.length < 2, action: () => docStore.alignSelection("right") },
+            { label: "Align Left", shortcut: "Ctrl+Alt+L", disabled: !arrangeCaps?.canAlign, action: () => docStore.alignSelection("left") },
+            { label: "Align Top", shortcut: "Ctrl+Alt+T", disabled: !arrangeCaps?.canAlign, action: () => docStore.alignSelection("top") },
+            { label: "Align Right", shortcut: "Ctrl+Alt+R", disabled: !arrangeCaps?.canAlign, action: () => docStore.alignSelection("right") },
+            { label: "Align Bottom", shortcut: "Ctrl+Alt+B", disabled: !arrangeCaps?.canAlign, action: () => docStore.alignSelection("bottom") },
+            { label: "Align Center", shortcut: "Ctrl+Alt+E", disabled: !arrangeCaps?.canAlign, action: () => docStore.alignSelection("center") },
+            { label: "Align Middle", shortcut: "Ctrl+Alt+M", disabled: !arrangeCaps?.canAlign, action: () => docStore.alignSelection("middle") },
+            { label: "Center in Document", disabled: !arrangeCaps?.canCenterInDoc, action: () => docStore.centerSelectionInDocument() },
             { sep: true, label: "" },
-            { label: "Align Top", disabled: docStore.selection.length < 2, action: () => docStore.alignSelection("top") },
-            { label: "Align Middle", disabled: docStore.selection.length < 2, action: () => docStore.alignSelection("middle") },
-            { label: "Align Bottom", disabled: docStore.selection.length < 2, action: () => docStore.alignSelection("bottom") },
+            { label: "Align Width", disabled: !arrangeCaps?.canMatchSize, action: () => docStore.matchSelectionSize("width") },
+            { label: "Align Height", disabled: !arrangeCaps?.canMatchSize, action: () => docStore.matchSelectionSize("height") },
+            { label: "Align Size", disabled: !arrangeCaps?.canMatchSize, action: () => docStore.matchSelectionSize("both") },
             { sep: true, label: "" },
-            { label: "Distribute Horizontally", disabled: docStore.selection.length < 3, action: () => docStore.distributeSelection("horizontal") },
-            { label: "Distribute Vertically", disabled: docStore.selection.length < 3, action: () => docStore.distributeSelection("vertical") },
+            { label: "Distribute Horizontally", disabled: !arrangeCaps?.canDistribute, action: () => docStore.distributeSelection("horizontal") },
+            { label: "Distribute Vertically", disabled: !arrangeCaps?.canDistribute, action: () => docStore.distributeSelection("vertical") },
             { sep: true, label: "" },
-            { label: "Match Width", disabled: docStore.selection.length < 2, action: () => docStore.matchSelectionSize("width") },
-            { label: "Match Height", disabled: docStore.selection.length < 2, action: () => docStore.matchSelectionSize("height") },
-            { label: "Match Width & Height", disabled: docStore.selection.length < 2, action: () => docStore.matchSelectionSize("both") },
-            { sep: true, label: "" },
+            { label: "Flip Horizontal", shortcut: "Ctrl+Alt+H", disabled: !arrangeCaps?.canFlip, action: () => flipSelection("h") },
+            { label: "Flip Vertical", shortcut: "Ctrl+Alt+V", disabled: !arrangeCaps?.canFlip, action: () => flipSelection("v") },
+          ],
+        },
+        {
+          label: "Order",
+          disabled: !hasSel,
+          submenu: [
             { label: "Bring to Front", action: () => docStore.reorderSelection("front") },
             { label: "Bring Forward", action: () => docStore.reorderSelection("forward") },
             { label: "Send Backward", action: () => docStore.reorderSelection("backward") },

@@ -93,6 +93,7 @@ import { inkPath, inkShouldAppend } from "../core/ink";
 import { flattenMarkups, flattenPrompt } from "../core/flatten";
 import { askConfirm, askText } from "../core/ask";
 import { applyDocumentRedactions, changeSelectionCase, createDynamicLegendOnPage, fitSelectionToText, flipSelection, openPath } from "../core/actions";
+import { arrangeCapabilities } from "../core/arrange";
 import { caseText, hasCaseText, nextCase, TEXT_CASES } from "../core/textCase";
 import { markupText } from "../core/pasteText";
 import { useContentEdit } from "./ContentEditLayer";
@@ -3610,6 +3611,7 @@ function PageViewImpl({
     const curSel = store.selection;
     const targets = curSel.includes(m.id) ? curSel : [m.id];
     const targetSet = new Set(targets);
+    const arrangeCaps = arrangeCapabilities(doc.markups, targets);
     // Document order, because that is the z-order Tool Chest copies come back in.
     const chestTargets = doc.markups.filter((x) => targetSet.has(x.id));
     const allLocked = chestTargets.length > 0 && chestTargets.every((x) => x.locked);
@@ -3654,23 +3656,26 @@ function PageViewImpl({
       { label: "Group", shortcut: "Ctrl+G", disabled: !canGroupSelection(doc.markups, curSel), onClick: () => store.groupSelection() },
       { label: "Ungroup", shortcut: "Ctrl+Shift+G", disabled: !canUngroupSelection(doc.markups, curSel), onClick: () => store.ungroupSelection() },
       {
-        label: "Arrange — Align & Size",
-        disabled: targets.length < 2,
+        label: "Alignment",
+        disabled: targets.length === 0,
         submenu: [
-          { label: "Align Left", onClick: () => store.alignSelection("left") },
-          { label: "Align Center", onClick: () => store.alignSelection("center") },
-          { label: "Align Right", onClick: () => store.alignSelection("right") },
+          { label: "Align Left", shortcut: "Ctrl+Alt+L", disabled: !arrangeCaps.canAlign, onClick: () => store.alignSelection("left") },
+          { label: "Align Top", shortcut: "Ctrl+Alt+T", disabled: !arrangeCaps.canAlign, onClick: () => store.alignSelection("top") },
+          { label: "Align Right", shortcut: "Ctrl+Alt+R", disabled: !arrangeCaps.canAlign, onClick: () => store.alignSelection("right") },
+          { label: "Align Bottom", shortcut: "Ctrl+Alt+B", disabled: !arrangeCaps.canAlign, onClick: () => store.alignSelection("bottom") },
+          { label: "Align Center", shortcut: "Ctrl+Alt+E", disabled: !arrangeCaps.canAlign, onClick: () => store.alignSelection("center") },
+          { label: "Align Middle", shortcut: "Ctrl+Alt+M", disabled: !arrangeCaps.canAlign, onClick: () => store.alignSelection("middle") },
+          { label: "Center in Document", disabled: !arrangeCaps.canCenterInDoc, onClick: () => store.centerSelectionInDocument() },
           { separator: true, label: "" },
-          { label: "Align Top", onClick: () => store.alignSelection("top") },
-          { label: "Align Middle", onClick: () => store.alignSelection("middle") },
-          { label: "Align Bottom", onClick: () => store.alignSelection("bottom") },
+          { label: "Align Width", disabled: !arrangeCaps.canMatchSize, onClick: () => store.matchSelectionSize("width") },
+          { label: "Align Height", disabled: !arrangeCaps.canMatchSize, onClick: () => store.matchSelectionSize("height") },
+          { label: "Align Size", disabled: !arrangeCaps.canMatchSize, onClick: () => store.matchSelectionSize("both") },
           { separator: true, label: "" },
-          { label: "Distribute Horizontally", disabled: targets.length < 3, onClick: () => store.distributeSelection("horizontal") },
-          { label: "Distribute Vertically", disabled: targets.length < 3, onClick: () => store.distributeSelection("vertical") },
+          { label: "Distribute Horizontally", disabled: !arrangeCaps.canDistribute, onClick: () => store.distributeSelection("horizontal") },
+          { label: "Distribute Vertically", disabled: !arrangeCaps.canDistribute, onClick: () => store.distributeSelection("vertical") },
           { separator: true, label: "" },
-          { label: "Match Width", onClick: () => store.matchSelectionSize("width") },
-          { label: "Match Height", onClick: () => store.matchSelectionSize("height") },
-          { label: "Match Width & Height", onClick: () => store.matchSelectionSize("both") },
+          { label: "Flip Horizontal", shortcut: "Ctrl+Alt+H", disabled: !arrangeCaps.canFlip, onClick: () => flipSelection("h", targets) },
+          { label: "Flip Vertical", shortcut: "Ctrl+Alt+V", disabled: !arrangeCaps.canFlip, onClick: () => flipSelection("v", targets) },
         ],
       },
       {
@@ -3739,18 +3744,6 @@ function PageViewImpl({
           store.setSelection([m.id]);
           setVertexEditId(m.id);
         },
-      },
-      {
-        label: "Flip horizontal",
-        shortcut: "Alt+Shift+H",
-        disabled: !chestTargets.some((x) => canMirror(x)),
-        onClick: () => flipSelection("h", targets),
-      },
-      {
-        label: "Flip vertical",
-        shortcut: "Alt+Shift+V",
-        disabled: !chestTargets.some((x) => canMirror(x)),
-        onClick: () => flipSelection("v", targets),
       },
       {
         label: "Add leader…",
@@ -4710,20 +4703,47 @@ function PageViewImpl({
         ) : (
           chromeItems.map((it) => {
             const bb = it.bbox;
+            const multi = chromeItems.length >= 2;
+            const primaryId = selection[0];
+            const isPrimary =
+              multi &&
+              (it.kind === "single" ? it.markup.id === primaryId : it.members.some((x) => x.id === primaryId));
+            const stroke = isPrimary ? "#d97706" : "#2563eb";
+            const dotFill = isPrimary ? "#f59e0b" : "#2563eb";
+            const key = it.kind === "group" ? `sel-g-${it.groupId}` : `sel-${it.markup.id}`;
+            const tr = it.kind === "single" ? selTransform(it.markup) : undefined;
+            const cornerR = 2.8 / scale;
             return (
-              <rect
-                key={it.kind === "group" ? `sel-g-${it.groupId}` : `sel-${it.markup.id}`}
-                x={bb.minX}
-                y={bb.minY}
-                width={bb.maxX - bb.minX}
-                height={bb.maxY - bb.minY}
-                fill="none"
-                stroke="#2563eb"
-                strokeWidth={1 / scale}
-                strokeDasharray={`${4 / scale} ${3 / scale}`}
-                transform={it.kind === "single" ? selTransform(it.markup) : undefined}
-                pointerEvents="none"
-              />
+              <g key={key} transform={tr} pointerEvents="none">
+                <rect
+                  x={bb.minX}
+                  y={bb.minY}
+                  width={bb.maxX - bb.minX}
+                  height={bb.maxY - bb.minY}
+                  fill="none"
+                  stroke={stroke}
+                  strokeWidth={(isPrimary ? 1.4 : 1) / scale}
+                  strokeDasharray={`${4 / scale} ${3 / scale}`}
+                />
+                {multi &&
+                  [
+                    [bb.minX, bb.minY],
+                    [bb.maxX, bb.minY],
+                    [bb.maxX, bb.maxY],
+                    [bb.minX, bb.maxY],
+                  ].map(([cx, cy], ci) => (
+                    <rect
+                      key={ci}
+                      x={cx - cornerR}
+                      y={cy - cornerR}
+                      width={cornerR * 2}
+                      height={cornerR * 2}
+                      fill={dotFill}
+                      stroke="#ffffff"
+                      strokeWidth={0.9 / scale}
+                    />
+                  ))}
+              </g>
             );
           })
         )}

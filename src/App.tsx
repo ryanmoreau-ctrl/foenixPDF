@@ -429,6 +429,24 @@ export default function App() {
       /** View state of the focused split — what zoom shortcuts act on. */
       const view = () => ap.panes[ap.activePane] ?? { zoom: 1 };
 
+      // Ctrl+Alt+L/T/R/B/E/M align selected markups to the primary markup;
+      // Ctrl+Alt+H/V mirror the selection (Bluebeam Revu alignment shortcuts).
+      // Read by `code` so macOS Option keystrokes ("¬", "®", "†", etc.) work
+      // and never fall through into Ctrl+R/Ctrl+M/Ctrl+H below.
+      if (mod && e.altKey && !e.shiftKey) {
+        switch (e.code) {
+          case "KeyL": e.preventDefault(); if (d && ds.selection.length >= 2) ds.alignSelection("left"); return;
+          case "KeyT": e.preventDefault(); if (d && ds.selection.length >= 2) ds.alignSelection("top"); return;
+          case "KeyR": e.preventDefault(); if (d && ds.selection.length >= 2) ds.alignSelection("right"); return;
+          case "KeyB": e.preventDefault(); if (d && ds.selection.length >= 2) ds.alignSelection("bottom"); return;
+          case "KeyE": e.preventDefault(); if (d && ds.selection.length >= 2) ds.alignSelection("center"); return;
+          case "KeyM": e.preventDefault(); if (d && ds.selection.length >= 2) ds.alignSelection("middle"); return;
+          case "KeyH": e.preventDefault(); if (d && ds.selection.length) flipSelection("h"); return;
+          case "KeyV": e.preventDefault(); if (d && ds.selection.length) flipSelection("v"); return;
+        }
+        return;
+      }
+
       // Alt+Shift+H / Alt+Shift+V mirror the selection. Read by `code`, not
       // `key`: on a Mac, Option+Shift+H types "Ó" and Option+Shift+V "◊".
       if (e.altKey && e.shiftKey && !mod && (e.code === "KeyH" || e.code === "KeyV")) {
@@ -453,7 +471,7 @@ export default function App() {
         return;
       }
 
-      if (mod) {
+      if (mod && !e.altKey) {
         // Ctrl+Shift+C / Cmd+Shift+C toggles Format Painter, not a copy — checked
         // by `code` as well as `key` because Ctrl+Shift+C can emit a control
         // character on macOS, and preempts the text-selection copy branch below.

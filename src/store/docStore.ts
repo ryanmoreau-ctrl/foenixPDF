@@ -22,6 +22,7 @@ import { askText } from "../core/ask";
 import { computeLegendRows } from "../core/legend";
 import {
   alignMarkups,
+  centerMarkupsInDocument,
   distributeMarkups,
   matchMarkupSize,
   reorderMarkups,
@@ -514,6 +515,7 @@ interface DocStore {
   groupSelection: () => void;
   ungroupSelection: () => void;
   alignSelection: (mode: AlignMode) => void;
+  centerSelectionInDocument: () => void;
   distributeSelection: (axis: DistributeAxis) => void;
   matchSelectionSize: (mode: MatchSizeMode) => void;
   reorderSelection: (op: OrderOp) => void;
@@ -1704,15 +1706,40 @@ export const useDocStore = create<DocStore>((set, get) => ({
     const s = get();
     const doc = s.active();
     if (!doc || s.selection.length < 2) return;
-    get().commit(doc.id, alignMarkups(doc.markups, s.selection, mode));
+    const next = alignMarkups(doc.markups, s.selection, mode);
+    if (next === doc.markups) {
+      useAppStore.getState().setStatus(`Selection is already aligned (${mode})`);
+      return;
+    }
+    get().commit(doc.id, next);
     useAppStore.getState().setStatus(`Aligned ${s.selection.length} markups (${mode})`);
+  },
+
+  centerSelectionInDocument() {
+    const s = get();
+    const doc = s.active();
+    if (!doc || s.selection.length === 0) return;
+    const next = centerMarkupsInDocument(doc.markups, s.selection, doc.pageSizes);
+    if (next === doc.markups) {
+      useAppStore.getState().setStatus("Selection is already centered in document");
+      return;
+    }
+    get().commit(doc.id, next);
+    useAppStore.getState().setStatus(
+      `Centered ${s.selection.length === 1 ? "markup" : `${s.selection.length} markups`} in document`,
+    );
   },
 
   distributeSelection(axis) {
     const s = get();
     const doc = s.active();
     if (!doc || s.selection.length < 3) return;
-    get().commit(doc.id, distributeMarkups(doc.markups, s.selection, axis));
+    const next = distributeMarkups(doc.markups, s.selection, axis);
+    if (next === doc.markups) {
+      useAppStore.getState().setStatus(`Selection is already evenly distributed (${axis})`);
+      return;
+    }
+    get().commit(doc.id, next);
     useAppStore.getState().setStatus(`Distributed ${s.selection.length} markups (${axis})`);
   },
 
@@ -1720,8 +1747,13 @@ export const useDocStore = create<DocStore>((set, get) => ({
     const s = get();
     const doc = s.active();
     if (!doc || s.selection.length < 2) return;
-    get().commit(doc.id, matchMarkupSize(doc.markups, s.selection, mode));
-    useAppStore.getState().setStatus(`Matched ${mode} on ${s.selection.length} markups`);
+    const next = matchMarkupSize(doc.markups, s.selection, mode);
+    if (next === doc.markups) {
+      useAppStore.getState().setStatus(`Selection already matches ${mode === "both" ? "size" : mode}`);
+      return;
+    }
+    get().commit(doc.id, next);
+    useAppStore.getState().setStatus(`Matched ${mode === "both" ? "size" : mode} on ${s.selection.length} markups`);
   },
 
   reorderSelection(op) {
