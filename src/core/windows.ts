@@ -24,7 +24,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { SHARED_CHANGED, isTauri, vaultRelease, vaultSnapshotDoc, type SharedChange } from "./commands";
 import { nativeFor } from "./nativeRender";
 import { showAlert } from "./ask";
-import { docRegistry, useDocStore, type DocHistory, type OpenDoc, type Snapshot } from "../store/docStore";
+import { awaitHydration, docRegistry, useDocStore, type DocHistory, type OpenDoc, type Snapshot } from "../store/docStore";
 import { useAppStore } from "../store/appStore";
 import { useToolChest } from "../store/toolchestStore";
 
@@ -168,6 +168,7 @@ function unpackParcel(raw: ArrayBuffer): { header: ParcelHeader; chunks: ArrayBu
  * the tab is sent. The caller puts it back if this comes back false.
  */
 export async function moveTab(docId: string, target?: DropTarget, emptied = false): Promise<boolean> {
+  await awaitHydration(docId);
   const store = useDocStore.getState();
   const doc = store.docs.find((d) => d.id === docId);
   const reg = docRegistry.get(docId);

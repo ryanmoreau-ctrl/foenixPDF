@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useLayoutEffect, useState } from "react";
 import { MenuBar } from "./components/MenuBar";
 import { Toolbar } from "./components/Toolbar";
 import { TabBar } from "./components/TabBar";
@@ -9,6 +9,7 @@ import { StatusBar } from "./components/StatusBar";
 import { ContextMenu, useContextMenu } from "./components/ContextMenu";
 import { initWindowLinks } from "./core/windows";
 import { setTileSharpening } from "./core/tileCache";
+import { onGpuFallback, resolveRenderBackend } from "./core/glCompositor";
 import { Dialogs } from "./components/Dialogs";
 import { AskHost } from "./components/AskHost";
 import { useAppStore, type ToolId } from "./store/appStore";
@@ -143,6 +144,8 @@ export default function App() {
   const tool = useAppStore((s) => s.tool);
   const sketchMode = useAppStore((s) => s.sketchMode);
   const sharpen = useAppStore((s) => s.preferences.sharpen);
+  const renderBackend = useAppStore((s) => s.preferences.renderBackend);
+  const [gpuFallbackTick, setGpuFallbackTick] = useState(0);
   const theme = useAppStore((s) => s.preferences.theme);
   const accent = useAppStore((s) => s.preferences.accent);
   const workspaceDarkMode = useAppStore((s) => s.preferences.workspaceDarkMode);
@@ -245,10 +248,16 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tool]);
 
-  // "Sharpen page": the tile cache redraws when it changes
-  useEffect(() => {
-    setTileSharpening(sharpen);
-  }, [sharpen]);
+  // Sync CPU tile sharpening with the active rendering backend:
+  // - In GPU (WebGL2) mode, sharpening runs in a <0.2 ms fragment shader over
+  //   the composited framebuffer, so Rust PDFium renders unsharpened tiles with
+  //   zero 2px border and zero CPU sharpening pass.
+  // - In CPU (Canvas2D) mode, Rust PDFium sharpens tiles directly.
+  useEffect(() => onGpuFallback(() => setGpuFallbackTick((t) => t + 1)), []);
+  useLayoutEffect(() => {
+    const gpuActive = resolveRenderBackend(renderBackend) === "gpu";
+    setTileSharpening(!gpuActive && sharpen);
+  }, [sharpen, renderBackend, gpuFallbackTick]);
 
   // theme + independent workspace dark mode
   useEffect(() => {

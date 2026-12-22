@@ -484,7 +484,7 @@ pub fn rewrite_ocg_visibility(orig_bytes: &[u8], hidden_ids: &[String]) -> Resul
     doc_to_bytes(&mut doc)
 }
 
-fn read_bookmarks(
+pub(crate) fn read_bookmarks(
     lib: &dyn PdfiumLibraryBindings,
     doc: FPDF_DOCUMENT,
     parent: FPDF_BOOKMARK,
@@ -527,6 +527,62 @@ fn read_bookmarks(
         cur = unsafe { lib.FPDFBookmark_GetNextSibling(doc, cur) };
     }
     out
+}
+
+/// Fast metadata extraction using PDFium only (zero `lopdf` parse, zero multi-page
+/// content-stream loads). `page0_rot` is read from an already-loaded page 0 so
+/// page 0 is exact and warm in PDFium's page cache; pages `1..n` temporarily carry
+/// displayed sizes with `rot = 0` (exact displayed geometry) until background
+/// hydration supplies exact `/Rotate` values and OCGs.
+pub fn extract_doc_info_fast(
+    lib: &dyn PdfiumLibraryBindings,
+    handle: FPDF_DOCUMENT,
+    num_pages: u32,
+    page0_rot: i32,
+) -> NativeDocInfo {
+    let n = num_pages as usize;
+    let mut page_rotations = Vec::with_capacity(n);
+    let mut page_sizes = Vec::with_capacity(n);
+    let mut page_labels = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let idx = i as i32;
+        let rot = if i == 0 { page0_rot } else { 0 };
+        let mut sz = FS_SIZEF { width: 612.0, height: 792.0 };
+        unsafe {
+            let _ = lib.FPDF_GetPageSizeByIndexF(handle, idx, &mut sz);
+        }
+        let (w, h) = if rot == 90 || rot == 270 {
+            (sz.height as f64, sz.width as f64)
+        } else {
+            (sz.width as f64, sz.height as f64)
+        };
+        page_sizes.push(NativePageSize { w: w.max(1.0), h: h.max(1.0) });
+        page_rotations.push(rot);
+        page_labels.push(page_label(lib, handle, idx));
+    }
+
+    let mut budget = 10_000usize;
+    let outline = read_bookmarks(lib, handle, std::ptr::null_mut(), 0, &mut budget);
+
+    let meta = NativeDocMeta {
+        title: meta_text(lib, handle, "Title"),
+        author: meta_text(lib, handle, "Author"),
+        subject: meta_text(lib, handle, "Subject"),
+        keywords: meta_text(lib, handle, "Keywords"),
+        creator: meta_text(lib, handle, "Creator"),
+        producer: meta_text(lib, handle, "Producer"),
+    };
+
+    NativeDocInfo {
+        num_pages,
+        page_sizes,
+        page_rotations,
+        page_labels,
+        outline,
+        meta,
+        ocgs: Vec::new(),
+    }
 }
 
 /// Extract complete document metadata (unrotated page sizes, rotations, labels,

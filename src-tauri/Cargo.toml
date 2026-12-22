@@ -1,6 +1,6 @@
 [package]
 name = "foenixpdf"
-version = "0.2.23"
+version = "0.2.24"
 description = "foenixPDF - High-performance AEC PDF markup, measurement & collaboration editor"
 authors = ["foenixPDF"]
 edition = "2021"
@@ -42,6 +42,8 @@ arboard = { version = "3", default-features = false, features = ["image-data", "
 # Page rasterisation for the viewport — see render.rs. The library itself is a
 # shared object fetched by scripts/fetch-pdfium.sh and shipped beside the app.
 pdfium-render = { version = "0.9.4", default-features = false, features = ["pdfium_latest"] }
+# Zero-copy shared-memory tile slots between the main process and `--pdfium-worker` children.
+memmap2 = "0.9"
 # Markdown → a clean-typeset page for "Convert to PDF" (markdown.rs): the
 # CommonMark/GFM parser, plus fenced-code highlighting in GitHub's colours.
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }

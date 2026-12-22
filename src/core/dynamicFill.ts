@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { Point } from "../types";
 import { isTauri } from "./commands";
 import { nativeFor } from "./nativeRender";
+import { readCanvasPixels } from "./glCompositor";
 
 export interface DynamicFillWall {
   a: Point; // view-space PDF points
@@ -61,13 +62,11 @@ export function dynamicFillMulti(
   tolerance = 24,
   gapPx = 1,
 ): DynamicFillResult {
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx || seedsPt.length === 0) return { polygons: [], filledPixels: 0 };
+  if (seedsPt.length === 0) return { polygons: [], filledPixels: 0 };
   const W = canvas.width;
   const H = canvas.height;
-
-  const img = ctx.getImageData(0, 0, W, H);
-  const data = img.data;
+  const data = readCanvasPixels(canvas, 0, 0, W, H);
+  if (!data) return { polygons: [], filledPixels: 0 };
 
   // 1. Build wall mask from page pixels
   const isWall = new Uint8Array(W * H);

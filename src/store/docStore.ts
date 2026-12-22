@@ -4,9 +4,10 @@ import { loadPdf, getOutline, resolveDestPage, closingPdf } from "../core/pdfjs"
 import {
   checkPdfSecurity,
   extractFoenixData,
+  hydratePdfFile,
   importExternalAnnots,
   isTauri,
-  openPdfFile,
+  openPdfFast,
   readFileBytes,
   readFormFields,
   releaseDoc,
@@ -32,8 +33,10 @@ import {
   type OrderOp,
 } from "../core/arrange";
 import { clearContentSnapCache } from "../core/snapContent";
+import { resolveRenderBackend } from "../core/glCompositor";
+import { setTileSharpening } from "../core/tileCache";
 import { clearPhotoQuadsCache } from "../core/workspaceDarkPhotos";
-import { carryTiles, invalidateDoc } from "../core/tileCache";
+import { carryTiles, invalidateDoc, markPagesStale } from "../core/tileCache";
 import {
   nativeClose,
   nativeDocInfo,
@@ -41,6 +44,7 @@ import {
   nativeGetBytes,
   nativeOpen,
   registerNativeOpen,
+  updateNativeDocInfo,
   useJsRenderer,
   type NativeBookmark,
   type NativeDocInfo,
@@ -134,6 +138,17 @@ export interface DocRegistryEntry {
 }
 
 export const docRegistry = new Map<string, DocRegistryEntry>();
+
+/**
+ * In-flight background hydration promises for documents opened via `openPdfFast`.
+ * Save / byte-rewrite / tab-move await this so XMP markups, external annotations,
+ * form fields, and `DocCache` are guaranteed complete before mutating or saving.
+ */
+const pendingHydrations = new Map<string, Promise<void>>();
+export async function awaitHydration(docId: string): Promise<void> {
+  const p = pendingHydrations.get(docId);
+  if (p) await p;
+}
 
 function createRegistryEntry(
   id: string,
@@ -890,7 +905,33 @@ export const useDocStore = create<DocStore>((set, get) => ({
     const id = uid();
     const engineKey = id;
     try {
-      const res = await openPdfFile(id, engineKey, path);
+      // Measure the live viewport (or welcome container) so Rust can start
+      // rasterising Page 0 speculatively at exact fit-page scale while React mounts.
+      let prefetch: { availW: number; availH: number; dpr: number; sharpen: boolean } | undefined;
+      if (typeof document !== "undefined" && typeof window !== "undefined") {
+        const vpEl = document.querySelector(".viewport") as HTMLElement | null;
+        const hostEl = vpEl ?? (document.querySelector(".welcome") as HTMLElement | null);
+        if (hostEl) {
+          const ap = useAppStore.getState();
+          const drawerH = !vpEl && ap.markupsOpen ? ap.markupsHeight : 0;
+          const availW = hostEl.clientWidth - 40;
+          const availH = hostEl.clientHeight - drawerH - 40;
+          const gpuActive = resolveRenderBackend(ap.preferences.renderBackend) === "gpu";
+          const cpuSharpen = !gpuActive && !!ap.preferences.sharpen;
+          setTileSharpening(cpuSharpen);
+          if (availW > 16 && availH > 16) {
+            prefetch = {
+              availW,
+              availH,
+              dpr: window.devicePixelRatio || 1,
+              sharpen: cpuSharpen,
+            };
+          }
+        }
+      }
+      // Phase 1 (instant, ~5–25 ms): open lazily straight into PDFium with ZERO
+      // full-file read and ZERO lopdf parse, starting Page 0 rasterisation immediately.
+      const res = await openPdfFast(id, path, prefetch);
       if (res.locked) {
         let unlockedBytes: ArrayBuffer | null = null;
         for (let tries = 0; tries < 3; tries++) {
@@ -918,15 +959,6 @@ export const useDocStore = create<DocStore>((set, get) => ({
       registerNativeOpen(id, info);
       docRegistry.set(id, createRegistryEntry(id, info.numPages, null, null));
 
-      const payload = res.payload;
-      const importedMarkups = res.importedMarkups ?? [];
-      const importedAnnotNms = res.importedAnnotNms ?? [];
-      const importedScales = res.importedScales ?? [];
-      const formFields = res.formFields ?? [];
-
-      const pageLabels =
-        payload?.pageLabels && payload.pageLabels.length === info.numPages ? payload.pageLabels : info.pageLabels;
-
       const convertNative = (nodes: NativeBookmark[]): BookmarkNode[] =>
         nodes.map((n) => ({
           id: uid(),
@@ -937,7 +969,7 @@ export const useDocStore = create<DocStore>((set, get) => ({
         }));
       const outlineBookmarks = convertNative(info.outline);
 
-      const meta: DocMeta = payload?.meta ?? {
+      const meta: DocMeta = {
         title: info.meta.title || name,
         author: info.meta.author,
         subject: info.meta.subject,
@@ -945,9 +977,6 @@ export const useDocStore = create<DocStore>((set, get) => ({
         creator: info.meta.creator,
         producer: info.meta.producer,
       };
-
-      const mergedMarkups = [...(payload?.markups ?? []), ...importedMarkups];
-      const mergedImportedNms = [...new Set([...(payload?.importedAnnotNms ?? []), ...importedAnnotNms])];
 
       const doc: OpenDoc = {
         id,
@@ -957,27 +986,27 @@ export const useDocStore = create<DocStore>((set, get) => ({
         numPages: info.numPages,
         pageSizes: info.pageSizes,
         pageRotations: info.pageRotations,
-        pageLabels,
+        pageLabels: info.pageLabels,
         currentPage: 0,
         zoom: 1,
         fitMode: "fit-page",
         viewMode: viewMode ?? useAppStore.getState().preferences.viewMode,
-        markups: mergedMarkups,
-        calibrations: payload?.calibrations && payload.calibrations.length > 0 ? payload.calibrations : importedScales,
-        bookmarks: [...outlineBookmarks, ...(payload?.bookmarks ?? [])],
-        layers: payload?.layers ?? [{ name: "Default", visible: true, locked: false }],
-        customColumns: payload?.customColumns ?? [],
-        customColumnDefs: payload?.customColumnDefs ?? [],
-        spaces: payload?.spaces ?? [],
-        importedAnnotNms: mergedImportedNms,
-        statusSets: payload?.statusSets,
-        quantityLinks: payload?.quantityLinks ?? [],
-        formFields: payload?.formFields ?? formFields,
-        flags: payload?.flags ?? [],
+        markups: [],
+        calibrations: [],
+        bookmarks: outlineBookmarks,
+        layers: [{ name: "Default", visible: true, locked: false }],
+        customColumns: [],
+        customColumnDefs: [],
+        spaces: [],
+        importedAnnotNms: [],
+        statusSets: undefined,
+        quantityLinks: [],
+        formFields: [],
+        flags: [],
         guides: [],
         meta,
         dirty: false,
-        bytesDiverged: importedMarkups.length > 0 ? true : undefined,
+        bytesDiverged: undefined,
         ocrText: {},
         scrollTop: 0,
       };
@@ -988,15 +1017,129 @@ export const useDocStore = create<DocStore>((set, get) => ({
         selection: [],
         histories: { ...s.histories, [id]: { past: [], future: [] } },
       }));
-      if (importedMarkups.length > 0) {
-        useAppStore
-          .getState()
-          .setStatus(`Imported ${importedMarkups.length} external PDF markup${importedMarkups.length === 1 ? "" : "s"} for editing`);
-      }
+
+      // Phase 2 (background, non-blocking): parse once with `lopdf` from PDFium's
+      // RAM buffer, fill `DocCache`, hydrate XMP/external markups/forms/OCGs/
+      // rotations, and swap PDFium's view copy in-place if annotations were adopted.
+      const hydratePromise = hydratePdfFile(id, engineKey)
+        .then((h) => {
+          const live = get().docs.find((d) => d.id === id);
+          if (!live) return;
+
+          const payload = h.payload;
+          const importedMarkups = h.importedMarkups ?? [];
+          const importedAnnotNms = h.importedAnnotNms ?? [];
+          const importedScales = h.importedScales ?? [];
+          const formFields = h.formFields ?? [];
+
+          // Reconcile exact unrotated pageSizes & rotations for pages > 0 (page 0 was already exact).
+          let nextSizes = live.pageSizes;
+          let nextRots = live.pageRotations;
+          if (h.pageRotations && h.pageRotations.length === live.numPages) {
+            let rotChanged = false;
+            const sizesCopy = live.pageSizes.slice();
+            const rotsCopy = live.pageRotations.slice();
+            for (let i = 0; i < live.numPages; i++) {
+              const oldRot = live.pageRotations[i] ?? 0;
+              const newRot = h.pageRotations[i] ?? 0;
+              if (oldRot !== newRot) {
+                rotChanged = true;
+                rotsCopy[i] = newRot;
+                const oldSwapped = oldRot === 90 || oldRot === 270;
+                const newSwapped = newRot === 90 || newRot === 270;
+                if (oldSwapped !== newSwapped) {
+                  const sz = sizesCopy[i];
+                  if (sz) sizesCopy[i] = { w: sz.h, h: sz.w };
+                }
+              }
+            }
+            if (rotChanged) {
+              nextSizes = sizesCopy;
+              nextRots = rotsCopy;
+            }
+          }
+
+          // Update cached NativeDocInfo so LayersPanel (OCGs) and native tools stay in sync.
+          const cleanOutline = h.outline ? (h.outline as NativeBookmark[]) : undefined;
+          updateNativeDocInfo(id, {
+            ...(h.ocgs.length > 0 ? { ocgs: h.ocgs } : {}),
+            ...(nextRots !== live.pageRotations ? { pageRotations: nextRots, pageSizes: nextSizes } : {}),
+            ...(cleanOutline ? { outline: cleanOutline } : {}),
+          });
+
+          const patch: Partial<OpenDoc> = {};
+          if (nextRots !== live.pageRotations) {
+            patch.pageRotations = nextRots;
+            patch.pageSizes = nextSizes;
+          }
+          if (payload?.pageLabels && payload.pageLabels.length === live.numPages) {
+            patch.pageLabels = payload.pageLabels;
+          }
+          if (payload?.meta) {
+            patch.meta = payload.meta;
+          }
+
+          const hydratedMarkups = [...(payload?.markups ?? []), ...importedMarkups];
+          if (hydratedMarkups.length > 0) {
+            // Preserve any markup the user might already have added during the brief hydration window.
+            const hydratedIds = new Set(hydratedMarkups.map((m) => m.id));
+            const userAdded = live.markups.filter((m) => !hydratedIds.has(m.id));
+            patch.markups = [...hydratedMarkups, ...userAdded];
+          }
+          const mergedImportedNms = [...new Set([...(payload?.importedAnnotNms ?? []), ...importedAnnotNms])];
+          if (mergedImportedNms.length > 0) patch.importedAnnotNms = mergedImportedNms;
+
+          const hydratedCalibrations =
+            payload?.calibrations && payload.calibrations.length > 0 ? payload.calibrations : importedScales;
+          if (hydratedCalibrations.length > 0 && live.calibrations.length === 0) {
+            patch.calibrations = hydratedCalibrations;
+          }
+          if (cleanOutline || (payload?.bookmarks && payload.bookmarks.length > 0)) {
+            const pdfOut = cleanOutline ? convertNative(cleanOutline) : live.bookmarks.filter((b) => b.isPdfOutline);
+            const userBm = live.bookmarks.filter((b) => !b.isPdfOutline);
+            const payloadBm = payload?.bookmarks ?? [];
+            const payloadBmIds = new Set(payloadBm.map((b) => b.id));
+            patch.bookmarks = [...pdfOut, ...payloadBm, ...userBm.filter((b) => !payloadBmIds.has(b.id))];
+          }
+          if (payload?.layers && payload.layers.length > 0) patch.layers = payload.layers;
+          if (payload?.customColumns && payload.customColumns.length > 0) patch.customColumns = payload.customColumns;
+          if (payload?.customColumnDefs && payload.customColumnDefs.length > 0) patch.customColumnDefs = payload.customColumnDefs;
+          if (payload?.spaces && payload.spaces.length > 0) patch.spaces = payload.spaces;
+          if (payload?.statusSets) patch.statusSets = payload.statusSets;
+          if (payload?.quantityLinks && payload.quantityLinks.length > 0) patch.quantityLinks = payload.quantityLinks;
+          const hydratedForms = payload?.formFields ?? formFields;
+          if (hydratedForms.length > 0) patch.formFields = hydratedForms;
+          if (payload?.flags && payload.flags.length > 0) patch.flags = payload.flags;
+          if (importedMarkups.length > 0) patch.bytesDiverged = true;
+
+          if (Object.keys(patch).length > 0) {
+            get().updateDoc(id, patch);
+          }
+
+          // If annotations were stripped from PDFium's view copy, mark only the
+          // affected pages stale so PDFium refreshes cleanly behind the SVG layer
+          // with zero blank flash.
+          if (h.stripped) {
+            markPagesStale(id, h.strippedPages.length > 0 ? h.strippedPages : undefined);
+          }
+          if (importedMarkups.length > 0) {
+            useAppStore
+              .getState()
+              .setStatus(`Imported ${importedMarkups.length} external PDF markup${importedMarkups.length === 1 ? "" : "s"} for editing`);
+          }
+        })
+        .catch((err) => {
+          console.warn("hydrate_pdf_file failed:", err);
+        })
+        .finally(() => {
+          if (pendingHydrations.get(id) === hydratePromise) pendingHydrations.delete(id);
+        });
+      pendingHydrations.set(id, hydratePromise);
+
       return id;
     } catch (e) {
       if (String(e).includes("password") || String(e).includes("Cancelled")) throw e;
-      console.warn("open_pdf_file fast path unavailable, falling back to bytes open:", e);
+      console.warn("open_pdf_fast unavailable, falling back to bytes open:", e);
       const bytes = await readFileBytes(path);
       return get().openDocument(name, bytes, path, viewMode);
     }
@@ -1084,6 +1227,7 @@ export const useDocStore = create<DocStore>((set, get) => ({
   },
 
   closeDocument(id, opts) {
+    pendingHydrations.delete(id);
     // Hand the engine's parse back before the doc goes; it is the largest thing
     // this app holds and nothing else would ever reclaim it. Safe against the
     // reopen in `replaceBytes`, which gives the incoming document a *different*
@@ -1303,6 +1447,7 @@ export const useDocStore = create<DocStore>((set, get) => ({
   },
 
   async replaceBytes(docId, bytes, patch, opts) {
+    await awaitHydration(docId);
     const doc = get().docs.find((d) => d.id === docId);
     if (!doc) return docId;
     // Fast path: capture outgoing PDF as an O(1) Rust `Arc<Vec<u8>>` vault handle

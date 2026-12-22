@@ -42,6 +42,8 @@ const settled = new Map<string, boolean>();
 const pdfjsOnly = new Set<string>();
 /** Cached native metadata per open document (avoids duplicate IPC from LayersPanel etc.). */
 const docInfoCache = new Map<string, Promise<NativeDocInfo | null>>();
+/** Listeners notified when background hydration enriches a document's `NativeDocInfo` (e.g. OCGs). */
+const docInfoListeners = new Set<(docId: string) => void>();
 /** Cached per-page PDF user-space CropBox/MediaBox + `/Rotate` for `pageSpace`. */
 const pageBoxCache = new Map<string, Promise<NativePageBox | null>>();
 
@@ -142,13 +144,30 @@ export function nativeOpen(docId: string, bytes: ArrayBuffer, pages?: number): P
 
 /**
  * Register a document that Rust ALREADY opened directly into PDFium (via
- * `open_pdf_file`) without transferring PDF bytes through JavaScript.
+ * `open_pdf_file` / `open_pdf_fast`) without transferring PDF bytes through JavaScript.
  */
 export function registerNativeOpen(docId: string, info?: NativeDocInfo): void {
   ready.set(docId, Promise.resolve(true));
   settled.set(docId, true);
   markDocInRustMem(docId, true);
   if (info) docInfoCache.set(docId, Promise.resolve(info));
+}
+
+/** Merge hydrated metadata (OCGs, rotations, sizes, cleaned outline) into `docInfoCache` and notify listeners. */
+export function updateNativeDocInfo(docId: string, patch: Partial<NativeDocInfo>): void {
+  const prev = docInfoCache.get(docId);
+  if (!prev) return;
+  const next = prev.then((cur) => (cur ? { ...cur, ...patch } : null));
+  docInfoCache.set(docId, next);
+  void next.then((info) => {
+    if (info) docInfoListeners.forEach((cb) => cb(docId));
+  });
+}
+
+/** Subscribe to updates of cached `NativeDocInfo` (e.g., OCGs arriving from background hydration). */
+export function onDocInfoUpdated(cb: (docId: string) => void): () => void {
+  docInfoListeners.add(cb);
+  return () => docInfoListeners.delete(cb);
 }
 
 export function nativeClose(docId: string): void {

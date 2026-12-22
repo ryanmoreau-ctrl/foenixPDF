@@ -661,6 +661,203 @@ pub(crate) fn open_pdf_file_inner(key: &str, path: &str) -> Result<(OpenPdfResul
     ))
 }
 
+/// Result of [`open_pdf_fast`]: instant PDFium-only open (0 `lopdf` parse).
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenPdfFastResult {
+    pub locked: bool,
+    pub byte_length: usize,
+    pub doc_info: Option<crate::render_query::NativeDocInfo>,
+}
+
+/// Result of [`hydrate_pdf_file`]: deferred background `lopdf` inspection
+/// (XMP markups, external PDF markups, AcroForm fields, rotations, OCGs, and
+/// in-place view-copy annotation stripping).
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HydratePdfResult {
+    pub payload: Option<SavePayload>,
+    pub imported_markups: Vec<crate::model::Markup>,
+    pub imported_annot_nms: Vec<String>,
+    pub imported_scales: Vec<serde_json::Value>,
+    pub form_fields: Vec<crate::forms::PdfFormField>,
+    pub page_rotations: Option<Vec<i32>>,
+    pub ocgs: Vec<crate::render_query::NativeOcg>,
+    pub outline: Option<Vec<crate::render_query::NativeBookmark>>,
+    pub stripped: bool,
+    pub stripped_pages: Vec<u32>,
+}
+
+/// Instant lazy PDFium-first open: opens `path` directly via
+/// `FPDF_LoadCustomDocument` (reads ONLY trailer/xref/page 0 — 0 full-file read,
+/// 0 `lopdf` parse), pre-warms page 0, optionally starts rasterising Page 0
+/// speculatively while React mounts, and returns `NativeDocInfo`.
+pub(crate) fn open_pdf_fast_inner(
+    key: &str,
+    path: &str,
+    prefetch: Option<crate::render::OpenPrefetchHint>,
+) -> Result<OpenPdfFastResult, String> {
+    if !crate::render::is_available() {
+        return Err("PDFium unavailable".into());
+    }
+    match crate::render::open_fast_path_blocking(key.to_string(), std::path::PathBuf::from(path), prefetch)? {
+        crate::render::OpenFastOutcome::Locked { byte_length } => Ok(OpenPdfFastResult {
+            locked: true,
+            byte_length,
+            doc_info: None,
+        }),
+        crate::render::OpenFastOutcome::Opened { info, byte_length } => Ok(OpenPdfFastResult {
+            locked: false,
+            byte_length,
+            doc_info: Some(info),
+        }),
+    }
+}
+
+/// Background hydration after [`open_pdf_fast`]: borrows the bytes PDFium
+/// already holds in RAM (zero second disk read), parses once with `lopdf`,
+/// extracts XMP + external markups + forms + exact rotations/OCGs, strips
+/// adopted annotations in-place via `render::swap_bytes_blocking` if any were
+/// present, and returns the parsed `Document` for `DocCache`.
+pub(crate) fn hydrate_pdf_file_inner(key: &str) -> Result<(HydratePdfResult, Option<Document>), String> {
+    let raw_bytes = crate::render::doc_bytes_blocking(key)?;
+    let mut doc = load_pdf_mem(&raw_bytes).map_err(|e| format!("parse pdf: {e}"))?;
+
+    if doc.is_encrypted() && doc.authenticate_password("").is_err() {
+        return Ok((
+            HydratePdfResult {
+                payload: None,
+                imported_markups: Vec::new(),
+                imported_annot_nms: Vec::new(),
+                imported_scales: Vec::new(),
+                form_fields: Vec::new(),
+                page_rotations: None,
+                ocgs: Vec::new(),
+                outline: None,
+                stripped: false,
+                stripped_pages: Vec::new(),
+            },
+            None,
+        ));
+    }
+
+    if doc.is_encrypted() {
+        return Ok((
+            HydratePdfResult {
+                payload: None,
+                imported_markups: Vec::new(),
+                imported_annot_nms: Vec::new(),
+                imported_scales: Vec::new(),
+                form_fields: Vec::new(),
+                page_rotations: None,
+                ocgs: Vec::new(),
+                outline: None,
+                stripped: false,
+                stripped_pages: Vec::new(),
+            },
+            None,
+        ));
+    }
+
+    let payload = read_xmp(&doc).map(|(p, _)| p);
+    let existing_ids: BTreeSet<String> = payload
+        .as_ref()
+        .map(|p| p.markups.iter().map(|m| m.id.clone()).collect())
+        .unwrap_or_default();
+    let ext = crate::import_annots::import_external_markups_from_doc(&doc, &existing_ids);
+    let form_fields = crate::forms::extract_form_fields(&doc);
+    let (rots, ocgs) = crate::render_query::extract_rotations_and_ocgs_from_doc(&doc);
+
+    let pages = doc.get_pages();
+    let id_to_idx: HashMap<ObjectId, u32> = pages
+        .iter()
+        .filter_map(|(&pnum, &pid)| pnum.checked_sub(1).map(|idx| (pid, idx)))
+        .collect();
+    let (removed_ours, touched_ours) = drop_our_annots_except(
+        &mut doc,
+        &pages,
+        &BTreeSet::new(),
+        &std::collections::HashSet::new(),
+    );
+    let (removed_ext, touched_ext) = if !ext.markups.is_empty() {
+        crate::import_annots::strip_external_markup_annots_in_doc_pages(&mut doc)
+    } else {
+        (0, Vec::new())
+    };
+    let mut stripped_set: BTreeSet<u32> = BTreeSet::new();
+    for pid in touched_ours {
+        if let Some(&idx) = id_to_idx.get(&pid) {
+            stripped_set.insert(idx);
+        }
+    }
+    for idx in touched_ext {
+        stripped_set.insert(idx);
+    }
+    let stripped_pages: Vec<u32> = stripped_set.into_iter().collect();
+    let stripped = removed_ours > 0 || removed_ext > 0;
+    let mut clean_outline = None;
+    if stripped {
+        if removed_ours > 0 && removed_ext == 0 {
+            prune_unreachable(&mut doc);
+        }
+        let cleaned_bytes = doc_to_bytes(&mut doc)?;
+        // Swap PDFium's in-memory view copy cleanly (no-op if tab closed already)
+        // and read back the cleaned PDF outline (with our /FxBookmark entries stripped).
+        clean_outline = crate::render::swap_bytes_blocking(key.to_string(), cleaned_bytes)?;
+    } else {
+        // Attach the full RAM bytes so PDFium closes the lazy `std::fs::File` handle
+        // (avoiding Windows file-save sharing locks) and kicks off the async display optimiser.
+        let _ = crate::render::attach_bytes_blocking(key.to_string(), raw_bytes)?;
+    }
+
+    Ok((
+        HydratePdfResult {
+            payload,
+            imported_markups: ext.markups,
+            imported_annot_nms: ext.imported_nms,
+            imported_scales: ext.scales,
+            form_fields,
+            page_rotations: rots,
+            ocgs,
+            outline: clean_outline,
+            stripped,
+            stripped_pages,
+        },
+        Some(doc),
+    ))
+}
+
+/// Instant PDFium-first file open: opens lazily from disk, optionally starts a
+/// speculative Page 0 render, and returns metadata in milliseconds before `lopdf`.
+#[tauri::command]
+pub async fn open_pdf_fast(
+    key: String,
+    path: String,
+    prefetch: Option<crate::render::OpenPrefetchHint>,
+) -> Result<OpenPdfFastResult, String> {
+    tauri::async_runtime::spawn_blocking(move || open_pdf_fast_inner(&key, &path, prefetch))
+        .await
+        .map_err(|e| format!("open_pdf_fast task failed: {e}"))?
+}
+
+/// Background metadata hydration paired with [`open_pdf_fast`]: populates
+/// `DocCache`, returns XMP/external markups/forms/OCGs/rotations, and swaps
+/// PDFium's view bytes in-place if any annotations were adopted.
+#[tauri::command]
+pub async fn hydrate_pdf_file(
+    cache: tauri::State<'_, DocCache>,
+    key: String,
+    engine_key: String,
+) -> Result<HydratePdfResult, String> {
+    let (res, parsed) = tauri::async_runtime::spawn_blocking(move || hydrate_pdf_file_inner(&key))
+        .await
+        .map_err(|e| format!("hydrate_pdf_file task failed: {e}"))??;
+    if let Some(doc) = parsed {
+        cache.put(&engine_key, doc);
+    }
+    Ok(res)
+}
+
 /// Disk-direct single-pass PDF open: reads, inspects, strips adopted markups,
 /// loads into PDFium, caches the parsed `Document`, and returns compact metadata
 /// without shipping a single byte of the PDF to JavaScript.

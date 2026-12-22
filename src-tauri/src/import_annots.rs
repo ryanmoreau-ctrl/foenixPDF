@@ -1886,9 +1886,16 @@ pub fn import_external_markups_from_doc(doc: &Document, existing_ids: &BTreeSet<
 /// `/Widget`, `/3D`, etc. untouched) so that once adopted into the live SVG
 /// markup layer they are not double-painted by pdf.js / PDFium.
 pub fn strip_external_markup_annots_in_doc(doc: &mut Document) -> usize {
+    strip_external_markup_annots_in_doc_pages(doc).0
+}
+
+/// Same as [`strip_external_markup_annots_in_doc`], also returning the 0-based
+/// page indices whose `/Annots` actually had external markups removed.
+pub fn strip_external_markup_annots_in_doc_pages(doc: &mut Document) -> (usize, Vec<u32>) {
     let pages = doc.get_pages();
     let mut removed = 0usize;
-    for page_id in pages.values().copied() {
+    let mut touched_pages: Vec<u32> = Vec::new();
+    for (pnum, page_id) in pages {
         let existing = match doc
             .get_dictionary(page_id)
             .ok()
@@ -1906,6 +1913,7 @@ pub fn strip_external_markup_annots_in_doc(doc: &mut Document) -> usize {
             _ => continue,
         };
         let mut kept = Vec::with_capacity(arr.len());
+        let before_removed = removed;
         for obj in arr {
             let should_drop = match &obj {
                 Object::Reference(id) => doc
@@ -1925,6 +1933,9 @@ pub fn strip_external_markup_annots_in_doc(doc: &mut Document) -> usize {
                 kept.push(obj);
             }
         }
+        if removed > before_removed && pnum >= 1 {
+            touched_pages.push(pnum - 1);
+        }
         match arr_id {
             Some(id) => {
                 doc.objects.insert(id, Object::Array(kept));
@@ -1939,7 +1950,7 @@ pub fn strip_external_markup_annots_in_doc(doc: &mut Document) -> usize {
     if removed > 0 {
         crate::pdf::prune_unreachable(doc);
     }
-    removed
+    (removed, touched_pages)
 }
 
 pub fn import_external_annots_sync(

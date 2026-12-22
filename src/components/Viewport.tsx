@@ -7,7 +7,7 @@ import { isCycling } from "../core/markupCycle";
 import { useAppStore } from "../store/appStore";
 import { fromInches } from "../core/measure";
 import { uid } from "../core/id";
-import { prefetchPages, type PrefetchPageTarget } from "../core/tileCache";
+import { isForegroundBusy, onForegroundIdle, prefetchPages, type PrefetchPageTarget } from "../core/tileCache";
 import { scheduleThumbPrewarm } from "../core/thumbCache";
 import { useRenderBus } from "../store/renderBus";
 
@@ -98,6 +98,7 @@ const savedViews = new Map<string, { zoom: number; fitMode: "custom" | "fit-page
 
 export const Viewport = React.memo(function Viewport({ doc, paneIndex = 0 }: { doc: OpenDoc; paneIndex?: number }) {
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const [scrollerReady, setScrollerReady] = useState(false);
   const setStatus = useAppStore((s) => s.setStatus);
   const pane = useAppStore((s) => s.panes[paneIndex]);
   const setPaneView = useAppStore((s) => s.setPaneView);
@@ -111,8 +112,6 @@ export const Viewport = React.memo(function Viewport({ doc, paneIndex = 0 }: { d
     [paneIndex, setPaneView],
   );
 
-  const scale = view.zoom;
-
   /**
    * The last page there is. A page operation reopens the document with fewer
    * pages and keeps the view exactly as it was, so deleting the sheet being read
@@ -122,6 +121,59 @@ export const Viewport = React.memo(function Viewport({ doc, paneIndex = 0 }: { d
    * clamps as it renders too, so not even one frame shows the phantom.
    */
   const lastPage = Math.max(0, doc.numPages - 1);
+
+  const fitZoomFor = useCallback(
+    (mode: "fit-page" | "fit-width", pageIdx: number, scroller: HTMLElement | null): number | null => {
+      if (!scroller) return null;
+      const availW = scroller.clientWidth - 40;
+      const availH = scroller.clientHeight - 40;
+      if (availW <= 16 || availH <= 16) return null;
+      const size = doc.pageSizes[pageIdx] ?? { w: 612, h: 792 };
+      const rot = doc.pageRotations[pageIdx] ?? 0;
+      const swapped = rot === 90 || rot === 270;
+      const ptW = Math.max(1, swapped ? size.h : size.w);
+      const ptH = Math.max(1, swapped ? size.w : size.h);
+      const z = mode === "fit-width" ? availW / ptW : Math.min(availW / ptW, availH / ptH);
+      return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, z));
+    },
+    [doc.pageSizes, doc.pageRotations],
+  );
+
+  /**
+   * A pane switching document. Opening a second file used to inherit the first
+   * one's zoom and scroll — zoomed 9x into a big sheet, a smaller drawing then
+   * sat entirely off screen and looked like a blank page that would not
+   * render. A byte-level edit also arrives as a new id, and *that* must keep the
+   * view, so it is told apart by `replacementOf`.
+   */
+  const prevDocRef = useRef(doc.id);
+  const prevViewRef = useRef(view);
+  /** Set when this effect has decided the view for a document change, so the fit effect below stands down for it. */
+  const skipFitRef = useRef(false);
+
+  // Derive the exact fit zoom synchronously during render whenever the scroller
+  // already has layout dimensions so `PageView` paints at the true scale on
+  // Frame 0 (zero throwaway zoom=1 tile render, zero phantom ZOOM_SETTLE_MS lag).
+  const docSwitched = prevDocRef.current !== doc.id;
+  const isReplacement = docSwitched && replacementOf(doc.id) === prevDocRef.current;
+  const savedForDoc = docSwitched && !isReplacement ? savedViews.get(doc.id) : undefined;
+  const effectiveFitMode =
+    docSwitched && !isReplacement ? (savedForDoc ? savedForDoc.fitMode : "fit-page") : view.fitMode;
+  const rawPage =
+    docSwitched && !isReplacement ? (savedForDoc ? savedForDoc.currentPage : doc.currentPage ?? 0) : view.currentPage;
+  const activePage = Math.max(0, Math.min(rawPage, lastPage));
+  const computedFit =
+    effectiveFitMode !== "custom" ? fitZoomFor(effectiveFitMode, activePage, scrollerRef.current) : null;
+  const scale =
+    docSwitched && !isReplacement && savedForDoc && savedForDoc.fitMode === "custom"
+      ? savedForDoc.zoom
+      : computedFit ?? view.zoom;
+  const deferPaint = effectiveFitMode !== "custom" && !scrollerReady;
+
+  useLayoutEffect(() => {
+    if (!scrollerReady && scrollerRef.current) setScrollerReady(true);
+  }, [scrollerReady]);
+
   useEffect(() => {
     // the live page, not this render's: switching document sets the incoming
     // one's page in a layout effect, and the outgoing page must not undo it
@@ -146,20 +198,51 @@ export const Viewport = React.memo(function Viewport({ doc, paneIndex = 0 }: { d
     if (isActivePane) useDocStore.getState().updateDoc(doc.id, { currentPage: Math.min(view.currentPage, lastPage) });
   }, [isActivePane, doc.id, view.currentPage, lastPage]);
 
-  // Predictive adjacent-page prefetch: once the active page & zoom settle,
-  // pre-warm `currentPage + 1` and `currentPage - 1` off-thread in PDFium so
-  // flipping or scrolling to the next sheet has zero blank flash.
+  // Track page-turn direction so lookahead biases forward (`+1, +2, -1, +3`) when
+  // reading forward and backward (`-1, -2, +1, -3`) when paging backward.
+  const prevPageRef = useRef(activePage);
+  const pageDirRef = useRef<1 | -1>(1);
+  if (activePage !== prevPageRef.current) {
+    pageDirRef.current = activePage > prevPageRef.current ? 1 : -1;
+    prevPageRef.current = activePage;
+  }
+
+  // Completion-triggered, direction-aware adjacent-page prefetch: starts the
+  // instant the active page's foreground tiles finish (or after 35 ms if the
+  // active page was already an instant cache hit) so flipping pages is 0 ms.
   useEffect(() => {
-    if (!isActivePane || doc.numPages <= 1) return;
-    const cur = Math.min(view.currentPage, lastPage);
-    const timer = window.setTimeout(() => {
+    if (!isActivePane || doc.numPages <= 1 || deferPaint) return;
+    const cur = activePage;
+    const dir = pageDirRef.current;
+    let fired = false;
+    let timer = 0;
+
+    const runPrefetch = () => {
+      if (fired) return;
+      fired = true;
+      window.clearTimeout(timer);
+      const scroller = scrollerRef.current;
+      const viewportW = scroller ? Math.max(0, scroller.clientWidth) : undefined;
+      const viewportH = scroller ? Math.max(0, scroller.clientHeight) : undefined;
+      const order = [cur + dir, cur + dir * 2, cur - dir, cur + dir * 3];
       const targets: PrefetchPageTarget[] = [];
-      for (const p of [cur + 1, cur - 1]) {
-        if (p < 0 || p >= doc.numPages) continue;
+      const seen = new Set<number>();
+      for (const p of order) {
+        if (p < 0 || p >= doc.numPages || seen.has(p)) continue;
+        seen.add(p);
         const size = doc.pageSizes[p] ?? { w: 612, h: 792 };
         const rot = doc.pageRotations[p] ?? 0;
         const swapped = rot === 90 || rot === 270;
-        targets.push({ page: p, ptW: swapped ? size.h : size.w, ptH: swapped ? size.w : size.h, scale });
+        const targetScale =
+          effectiveFitMode !== "custom" ? fitZoomFor(effectiveFitMode, p, scroller) ?? scale : scale;
+        targets.push({
+          page: p,
+          ptW: swapped ? size.h : size.w,
+          ptH: swapped ? size.w : size.h,
+          scale: targetScale,
+          viewportW,
+          viewportH,
+        });
       }
       if (targets.length > 0) prefetchPages(doc.id, targets);
       // Also quietly pre-warm surrounding thumbnails in the background (yields to foreground tiles)
@@ -173,9 +256,17 @@ export const Viewport = React.memo(function Viewport({ doc, paneIndex = 0 }: { d
         tick: useRenderBus.getState().tick,
         windowSize: 20,
       });
-    }, 260);
-    return () => clearTimeout(timer);
-  }, [isActivePane, doc.id, doc.numPages, doc.pageSizes, doc.pageRotations, view.currentPage, lastPage, scale]);
+    };
+
+    const offIdle = onForegroundIdle(runPrefetch);
+    // If active page was already an instant cache hit (not busy), start promptly after 35 ms;
+    // otherwise wait up to 250 ms or until `onForegroundIdle` fires immediately on tile completion.
+    timer = window.setTimeout(runPrefetch, isForegroundBusy() ? 250 : 35);
+    return () => {
+      offIdle();
+      window.clearTimeout(timer);
+    };
+  }, [isActivePane, doc.id, doc.numPages, doc.pageSizes, doc.pageRotations, activePage, scale, effectiveFitMode, fitZoomFor, deferPaint]);
 
   const pageBox = useCallback(
     (i: number) => {
@@ -204,31 +295,17 @@ export const Viewport = React.memo(function Viewport({ doc, paneIndex = 0 }: { d
 
   // Fit modes
   const applyFit = useCallback(
-    (mode: "fit-page" | "fit-width") => {
-      const scroller = scrollerRef.current;
-      if (!scroller) return;
-      const box = pageBox(view.currentPage);
-      const availW = scroller.clientWidth - 40;
-      const availH = scroller.clientHeight - 40;
-      const z = mode === "fit-width" ? availW / (box.w / scale) : Math.min(availW / (box.w / scale), availH / (box.h / scale));
-      setView({ zoom: Math.max(0.01, Math.min(64, z)), fitMode: mode });
+    (mode: "fit-page" | "fit-width", pageIdx = Math.min(view.currentPage, lastPage)) => {
+      const z = fitZoomFor(mode, pageIdx, scrollerRef.current);
+      if (z === null) return;
+      const liveZoom = useAppStore.getState().panes[paneIndex]?.zoom ?? view.zoom;
+      const liveMode = useAppStore.getState().panes[paneIndex]?.fitMode ?? view.fitMode;
+      if (liveMode === mode && Math.abs(liveZoom - z) < 1e-5) return;
+      setView({ zoom: z, fitMode: mode });
     },
-    [view.currentPage, pageBox, scale, setView],
+    [view.currentPage, view.zoom, view.fitMode, lastPage, fitZoomFor, paneIndex, setView],
   );
 
-  /**
-   * A pane switching document. Opening a second file used to inherit the first
-   * one's zoom and scroll — zoomed 9x into a big sheet, a smaller drawing then
-   * sat entirely off screen and looked like a blank page that would not
-   * render. A byte-level edit also arrives as a new id, and *that* must keep the
-   * view, so it is told apart by `replacementOf`.
-   */
-  const prevDocRef = useRef(doc.id);
-  const prevViewRef = useRef(view);
-  /** Set when this effect has decided the view for a document change, so the fit effect below stands down for it. */
-  const skipFitRef = useRef(false);
-  /** Bumped to make the fit effect run for a new document whose fit mode is the same as the last one's. */
-  const [fitTick, setFitTick] = useState(0);
   useLayoutEffect(() => {
     const prev = prevDocRef.current;
     const prevView = prevViewRef.current;
@@ -248,7 +325,8 @@ export const Viewport = React.memo(function Viewport({ doc, paneIndex = 0 }: { d
     });
     const saved = savedViews.get(doc.id);
     if (saved) {
-      setView({ zoom: saved.zoom, fitMode: saved.fitMode, currentPage: saved.currentPage });
+      const z = saved.fitMode !== "custom" ? fitZoomFor(saved.fitMode, saved.currentPage, scroller) ?? saved.zoom : saved.zoom;
+      setView({ zoom: z, fitMode: saved.fitMode, currentPage: saved.currentPage });
       // after the restored zoom has laid the pages out at their real size
       requestAnimationFrame(() => {
         if (!scroller) return;
@@ -256,16 +334,16 @@ export const Viewport = React.memo(function Viewport({ doc, paneIndex = 0 }: { d
         scroller.scrollTop = saved.top;
       });
     } else {
-      setView({ fitMode: "fit-page", currentPage: doc.currentPage ?? 0 });
+      const targetPage = Math.max(0, Math.min(doc.currentPage ?? 0, lastPage));
+      const z = fitZoomFor("fit-page", targetPage, scroller);
+      setView({ ...(z !== null ? { zoom: z } : {}), fitMode: "fit-page", currentPage: targetPage });
       if (scroller) scroller.scrollTo(0, 0);
-      // fit on the next render, once the view names this document's page
-      setFitTick((t) => t + 1);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [doc.id]);
   prevViewRef.current = view;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (skipFitRef.current) {
       skipFitRef.current = false;
       return;
@@ -274,7 +352,7 @@ export const Viewport = React.memo(function Viewport({ doc, paneIndex = 0 }: { d
     // doc.id too: switching to another document already in fit-page mode must
     // fit *its* page, not keep the zoom that fitted the last one
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view.fitMode, view.currentPage, doc.id, fitTick]);
+  }, [view.fitMode, view.currentPage, doc.id]);
 
   // Re-fit on container resize
   const refitRef = useRef<() => void>(() => {});
@@ -739,7 +817,14 @@ export const Viewport = React.memo(function Viewport({ doc, paneIndex = 0 }: { d
     return (
       <div className="page-shell" data-page={p} key={p}>
         {mounted ? (
-          <PageView doc={doc} pageIndex={p} scale={scale} onNavigate={goToPage} />
+          <PageView
+            doc={doc}
+            pageIndex={p}
+            scale={scale}
+            onNavigate={goToPage}
+            isActivePage={p === activePage}
+            deferPaint={deferPaint}
+          />
         ) : (
           // what an unrendered page looks like anyway: a blank sheet
           <div className="page-view" style={{ width: box.w, height: box.h }} />
@@ -752,7 +837,7 @@ export const Viewport = React.memo(function Viewport({ doc, paneIndex = 0 }: { d
 
   const pages: React.ReactNode[] = [];
   if (doc.viewMode === "single") {
-    pages.push(shell(Math.min(view.currentPage, lastPage), true));
+    pages.push(shell(activePage, true));
   } else if (doc.viewMode === "facing") {
     for (let i = 0; i < doc.numPages; i += 2) {
       pages.push(

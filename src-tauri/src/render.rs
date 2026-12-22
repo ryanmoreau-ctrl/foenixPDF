@@ -65,13 +65,13 @@
 //! rendering with pdf.js — slower, never broken.
 
 use crate::pdf::{doc_to_bytes, load_pdf_mem};
-use crate::render_pool::{SharedDoc, WorkerClient};
+use crate::render_pool::{open_lazy_file_doc, LazyFileBacking, SharedDoc, WorkerClient};
 use crate::render_query::{
-    automark_regions_doc, batch_link_scan_doc, encode_rgba_jpeg, extract_doc_info, extract_doc_info_parts,
-    extract_page_box, extract_page_links, extract_page_text_boxes, page_text_char_counts_doc,
-    render_file_preview_rgba, render_snapshot_preview_rgba, rewrite_ocg_visibility, search_document_ex,
-    NativeBatchLinkMatch, NativeBatchLinkTarget, NativeDocInfo, NativeLinkBox, NativeOcg, NativePageBox, NativeRect,
-    NativeSearchHit, NativeTextBox,
+    automark_regions_doc, batch_link_scan_doc, encode_rgba_jpeg, extract_doc_info, extract_doc_info_fast,
+    extract_doc_info_parts, extract_page_box, extract_page_links, extract_page_text_boxes, page_text_char_counts_doc,
+    read_bookmarks, render_file_preview_rgba, render_snapshot_preview_rgba, rewrite_ocg_visibility, search_document_ex,
+    NativeBatchLinkMatch, NativeBatchLinkTarget, NativeBookmark, NativeDocInfo, NativeLinkBox, NativeOcg,
+    NativePageBox, NativeRect, NativeSearchHit, NativeTextBox,
 };
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
@@ -92,15 +92,15 @@ use std::time::{Duration, Instant};
 const FPDF_ANNOT: i32 = 0x01;
 const FPDF_REVERSE_BYTE_ORDER: i32 = 0x10;
 const FPDF_BITMAP_BGRA: i32 = 4;
+const FPDF_ERR_PASSWORD: u64 = 4;
 
 /// Sentinel error returned when a queued tile was superseded by a newer zoom/scroll.
 pub const CANCELLED_ERR: &str = "cancelled";
 
 /// Loaded pages kept per `FPDF_DOCUMENT`. Loading a page parses its content
-/// stream, which on a dense CAD sheet is most of the cost of a tile; a screen
-/// needs several tiles of the same page, and continuous view shows two or three
-/// pages at once.
-const PAGES_PER_DOC: usize = 4;
+/// stream, which on a dense CAD sheet is most of the cost of a tile; keeping 8
+/// pages hot makes flipping back and forth across nearby sheets instant.
+const PAGES_PER_DOC: usize = 8;
 
 /// Largest tile accepted, per side. The frontend asks for 2048; anything far
 /// beyond that is a bug, and a bitmap that size is a quarter-gigabyte.
@@ -129,16 +129,125 @@ const DISPLAY_OPT_CACHE_MAGIC: &[u8; 8] = b"FXOPT002";
 /// Skip display-PDF optimisation on files larger than this.
 const OPT_MAX_INPUT_BYTES: usize = 96 * 1024 * 1024;
 
-/// How long the very first tile render of a heavy document may wait for the
-/// background optimiser before falling back to the unoptimised handle. Waiting
-/// ~100ms once saves ~600–1000ms per tile on BIM 3D sheets.
-const OPT_FIRST_TILE_WAIT: Duration = Duration::from_millis(350);
+/// Cap when a warm `.fxopt` disk cache entry already exists (~5–15 ms read) so
+/// Tile 1 lands straight on the optimised handle with negligible wait.
+const OPT_CACHE_HIT_WAIT: Duration = Duration::from_millis(45);
+
+/// Cap when a cold document shows clear BIM-style raster explosion (dozens of
+/// JPEGs / many soft masks) and is small enough for `lopdf` to finish inside
+/// this window. All other PDFs render Tile 1 with 0 ms wait while the optimiser
+/// runs asynchronously in the background.
+const OPT_COLD_HEAVY_WAIT: Duration = Duration::from_millis(160);
+const OPT_COLD_WAIT_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenPrefetchHint {
+    pub avail_w: f32,
+    pub avail_h: f32,
+    pub dpr: f32,
+    pub sharpen: bool,
+}
+
+pub enum OpenFastOutcome {
+    Opened { info: NativeDocInfo, byte_length: usize },
+    Locked { byte_length: usize },
+}
+
+enum DocBytesReply {
+    Mem(Arc<Vec<u8>>),
+    Disk(PathBuf),
+}
+
+struct RenderedTile {
+    px: Vec<u8>,
+    already_sharpened: bool,
+}
+
+/// In-flight or completed speculative Page 0 render launched inside
+/// `open_pdf_fast` so Page 0 rasterises in parallel while React mounts.
+struct SpecSlot {
+    scale: f32,
+    w: u32,
+    h: u32,
+    sharpen: bool,
+    created: Instant,
+    state: Mutex<Option<Result<Vec<u8>, String>>>,
+    cv: Condvar,
+}
+
+impl SpecSlot {
+    fn new(scale: f32, w: u32, h: u32, sharpen: bool) -> Arc<Self> {
+        Arc::new(Self {
+            scale,
+            w,
+            h,
+            sharpen,
+            created: Instant::now(),
+            state: Mutex::new(None),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn finish(&self, res: Result<Vec<u8>, String>) {
+        if let Ok(mut g) = self.state.lock() {
+            *g = Some(res);
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait_and_crop(&self, rx: u32, ry: u32, rw: u32, rh: u32) -> Option<Result<Vec<u8>, String>> {
+        let mut g = self.state.lock().ok()?;
+        while g.is_none() {
+            let (ng, timed_out) = self.cv.wait_timeout(g, Duration::from_secs(5)).ok()?;
+            g = ng;
+            if timed_out.timed_out() {
+                return None;
+            }
+        }
+        match g.as_ref()? {
+            Ok(full) => {
+                let sw = self.w as usize;
+                if rx == 0 && ry == 0 && rw == self.w && rh == self.h && full.len() == sw * self.h as usize * 4 {
+                    return Some(Ok(full.clone()));
+                }
+                if (rx + rw) > self.w || (ry + rh) > self.h || full.len() < sw * self.h as usize * 4 {
+                    return None;
+                }
+                let row_bytes = rw as usize * 4;
+                let mut out = Vec::with_capacity(row_bytes * rh as usize);
+                for row in 0..rh as usize {
+                    let src_off = ((ry as usize + row) * sw + rx as usize) * 4;
+                    out.extend_from_slice(&full[src_off..src_off + row_bytes]);
+                }
+                Some(Ok(out))
+            }
+            Err(e) => Some(Err(e.clone())),
+        }
+    }
+}
 
 enum ControlJob {
     Open {
         key: String,
         bytes: Arc<Vec<u8>>,
         reply: mpsc::Sender<Result<u32, String>>,
+    },
+    OpenFastPath {
+        key: String,
+        path: PathBuf,
+        prefetch: Option<OpenPrefetchHint>,
+        reply: mpsc::Sender<Result<OpenFastOutcome, String>>,
+    },
+    AttachBytes {
+        key: String,
+        bytes: Arc<Vec<u8>>,
+        reply: mpsc::Sender<Result<bool, String>>,
+    },
+    SwapBytes {
+        key: String,
+        bytes: Arc<Vec<u8>>,
+        reply: mpsc::Sender<Result<Option<Vec<NativeBookmark>>, String>>,
     },
     Close {
         key: String,
@@ -208,7 +317,7 @@ enum ControlJob {
     },
     DocBytes {
         key: String,
-        reply: mpsc::Sender<Result<Arc<Vec<u8>>, String>>,
+        reply: mpsc::Sender<Result<DocBytesReply, String>>,
     },
     PageDisplaySize {
         key: String,
@@ -241,7 +350,19 @@ struct RenderJob {
     gen: u64,
     priority: f32,
     seq: u64,
-    reply: mpsc::Sender<Result<Vec<u8>, String>>,
+    reply: Option<mpsc::Sender<Result<RenderedTile, String>>>,
+    spec_slot: Option<Arc<SpecSlot>>,
+}
+
+impl RenderJob {
+    fn fail(self, err: String) {
+        if let Some(tx) = self.reply {
+            let _ = tx.send(Err(err.clone()));
+        }
+        if let Some(slot) = self.spec_slot {
+            slot.finish(Err(err));
+        }
+    }
 }
 
 struct QueueState {
@@ -268,6 +389,7 @@ struct Mailbox {
     worker_cv: Condvar,
     shared_docs: RwLock<HashMap<String, SharedDoc>>,
     solid_caches: RwLock<HashMap<String, Arc<ImageSolidCache>>>,
+    spec_slots: Mutex<HashMap<String, Arc<SpecSlot>>>,
     closed_log: Mutex<Vec<(u64, String)>>,
     pdfium_path: Option<PathBuf>,
     workers_spawned: AtomicBool,
@@ -288,9 +410,45 @@ impl Mailbox {
             worker_cv: Condvar::new(),
             shared_docs: RwLock::new(HashMap::new()),
             solid_caches: RwLock::new(HashMap::new()),
+            spec_slots: Mutex::new(HashMap::new()),
             closed_log: Mutex::new(Vec::new()),
             pdfium_path,
             workers_spawned: AtomicBool::new(false),
+        }
+    }
+
+    fn register_spec(&self, key: &str, slot: Arc<SpecSlot>) {
+        if let Ok(mut map) = self.spec_slots.lock() {
+            let now = Instant::now();
+            map.retain(|_, v| now.duration_since(v.created) < Duration::from_secs(4));
+            map.insert(key.to_string(), slot);
+        }
+    }
+
+    fn clear_spec(&self, key: &str) {
+        if let Ok(mut map) = self.spec_slots.lock() {
+            if let Some(old) = map.remove(key) {
+                old.finish(Err(CANCELLED_ERR.into()));
+            }
+        }
+    }
+
+    fn find_spec(&self, key: &str, scale: f32, x: f32, y: f32, w: u32, h: u32, sharpen: bool) -> Option<(Arc<SpecSlot>, u32, u32)> {
+        let mut map = self.spec_slots.lock().ok()?;
+        let slot = map.get(key)?.clone();
+        if slot.created.elapsed() > Duration::from_secs(4) {
+            map.remove(key);
+            return None;
+        }
+        if (slot.scale - scale).abs() > 1e-3 || slot.sharpen != sharpen || x < -0.5 || y < -0.5 {
+            return None;
+        }
+        let rx = x.round().max(0.0) as u32;
+        let ry = y.round().max(0.0) as u32;
+        if rx + w <= slot.w && ry + h <= slot.h {
+            Some((slot, rx, ry))
+        } else {
+            None
         }
     }
 
@@ -310,13 +468,7 @@ impl Mailbox {
         self.solid_caches.read().ok()?.get(key).cloned()
     }
 
-    fn unpublish_doc(&self, key: &str) {
-        if let Ok(mut map) = self.shared_docs.write() {
-            map.remove(key);
-        }
-        if let Ok(mut map) = self.solid_caches.write() {
-            map.remove(key);
-        }
+    fn notify_workers_close(&self, key: &str) {
         if let Ok(mut log) = self.closed_log.lock() {
             let seq = log.last().map(|(s, _)| s + 1).unwrap_or(1);
             log.push((seq, key.to_string()));
@@ -325,6 +477,26 @@ impl Mailbox {
                 log.drain(0..drop_n);
             }
         }
+        self.worker_cv.notify_all();
+    }
+
+    fn unpublish_doc(&self, key: &str) {
+        self.clear_spec(key);
+        if let Ok(mut map) = self.shared_docs.write() {
+            map.remove(key);
+        }
+        if let Ok(mut map) = self.solid_caches.write() {
+            map.remove(key);
+        }
+        self.notify_workers_close(key);
+    }
+
+    fn has_closed_since(&self, cursor: u64) -> bool {
+        self.closed_log
+            .lock()
+            .ok()
+            .and_then(|log| log.last().map(|(s, _)| *s > cursor))
+            .unwrap_or(false)
     }
 
     fn closed_since(&self, cursor: &mut u64) -> Vec<String> {
@@ -386,7 +558,7 @@ impl Mailbox {
             while i < st.renders.len() {
                 if st.renders[i].key == *key {
                     let dropped = st.renders.swap_remove(i);
-                    let _ = dropped.reply.send(Err(CANCELLED_ERR.into()));
+                    dropped.fail(CANCELLED_ERR.into());
                 } else {
                     i += 1;
                 }
@@ -406,7 +578,7 @@ impl Mailbox {
             let k = (job.key.clone(), job.page);
             let cur = st.min_gen.get(&k).copied().unwrap_or(0);
             if job.gen < cur {
-                let _ = job.reply.send(Err(CANCELLED_ERR.into()));
+                job.fail(CANCELLED_ERR.into());
                 return Ok(());
             }
             if job.gen > cur {
@@ -416,7 +588,7 @@ impl Mailbox {
                     let r = &st.renders[i];
                     if r.key == job.key && r.page == job.page && r.gen > 0 && r.gen < job.gen {
                         let dropped = st.renders.swap_remove(i);
-                        let _ = dropped.reply.send(Err(CANCELLED_ERR.into()));
+                        dropped.fail(CANCELLED_ERR.into());
                     } else {
                         i += 1;
                     }
@@ -446,16 +618,19 @@ impl Mailbox {
         renders.swap_remove(best)
     }
 
-    fn pop_worker_render(&self) -> Option<RenderJob> {
+    fn pop_worker_render(&self, closed_cursor: u64) -> Option<Option<RenderJob>> {
         let mut st = self.state.lock().ok()?;
         loop {
             if st.closed {
                 return None;
             }
+            if self.has_closed_since(closed_cursor) {
+                return Some(None);
+            }
             // Only steal work when the primary in-process thread is already busy or >= 2 tiles are queued,
             // so single-tile renders stay zero-IPC on the primary thread.
             if st.control.is_empty() && ((st.primary_busy && !st.renders.is_empty()) || st.renders.len() >= 2) {
-                return Some(Self::pop_best_render(&mut st.renders));
+                return Some(Some(Self::pop_best_render(&mut st.renders)));
             }
             st = self.worker_cv.wait(st).ok()?;
         }
@@ -464,7 +639,7 @@ impl Mailbox {
     fn requeue_render(&self, job: RenderJob) {
         if let Ok(mut st) = self.state.lock() {
             if st.closed {
-                let _ = job.reply.send(Err("render thread has stopped".into()));
+                job.fail("render thread has stopped".into());
                 return;
             }
             st.renders.push(job);
@@ -483,7 +658,7 @@ impl Mailbox {
             let r = &st.renders[i];
             if r.key == key && r.page == page && (min_gen == 0 || (r.gen > 0 && r.gen < target)) {
                 let dropped = st.renders.swap_remove(i);
-                let _ = dropped.reply.send(Err(CANCELLED_ERR.into()));
+                dropped.fail(CANCELLED_ERR.into());
             } else {
                 i += 1;
             }
@@ -596,6 +771,15 @@ pub fn is_available() -> bool {
     matches!(SERVICE.get(), Some(Ok(_)))
 }
 
+/// Pre-spawn the multi-process PDFium worker pool quietly in the background
+/// during app startup so the first multi-tile render never pays fork + init
+/// latency. Returns immediately; skips spawning in test/example binaries.
+pub fn warm_up_workers() {
+    if let Ok(mb) = mailbox() {
+        mb.maybe_spawn_workers();
+    }
+}
+
 fn mailbox() -> Result<&'static Arc<Mailbox>, String> {
     match SERVICE.get() {
         Some(Ok(mb)) => Ok(mb),
@@ -621,6 +805,49 @@ pub fn open_arc_blocking(key: String, bytes: Arc<Vec<u8>>) -> Result<u32, String
     recv(rx)
 }
 
+/// Single-hop lazy PDFium-first open directly from `path`: opens via
+/// `FPDF_LoadCustomDocument` (reads only trailer/xref/page 0 — 0 full-file read,
+/// 0 `lopdf` parse), pre-warms page 0, extracts `NativeDocInfo`, and optionally
+/// starts rasterising Page 0 speculatively while React mounts.
+pub fn open_fast_path_blocking(
+    key: String,
+    path: PathBuf,
+    prefetch: Option<OpenPrefetchHint>,
+) -> Result<OpenFastOutcome, String> {
+    let (tx, rx) = mpsc::channel();
+    mailbox()?.push_control(ControlJob::OpenFastPath {
+        key,
+        path,
+        prefetch,
+        reply: tx,
+    })?;
+    recv(rx)
+}
+
+/// Upgrade a lazily disk-opened document to its full in-memory `Arc<Vec<u8>>`
+/// once background hydration finishes reading it (closing the `std::fs::File`
+/// handle so Windows saves never hit file locks and kicking off the async
+/// display optimiser without stalling). Returns `Ok(false)` if already closed.
+pub fn attach_bytes_blocking(key: String, bytes: Arc<Vec<u8>>) -> Result<bool, String> {
+    let (tx, rx) = mpsc::channel();
+    mailbox()?.push_control(ControlJob::AttachBytes { key, bytes, reply: tx })?;
+    recv(rx)
+}
+
+/// Replace an already-open document's display bytes in-place (used when
+/// background hydration strips adopted annotations/outlines so the tab stays
+/// open with zero close/reopen flicker). Returns `Ok(Some(clean_outline))` on
+/// swap, or `Ok(None)` if `key` was already closed.
+pub fn swap_bytes_blocking(key: String, bytes: Vec<u8>) -> Result<Option<Vec<NativeBookmark>>, String> {
+    let (tx, rx) = mpsc::channel();
+    mailbox()?.push_control(ControlJob::SwapBytes {
+        key,
+        bytes: Arc::new(bytes),
+        reply: tx,
+    })?;
+    recv(rx)
+}
+
 /// Render one tile, blocking until it is done. RGBA, `w * h * 4` bytes.
 /// `sharpen` applies [`sharpened`] — the display setting, never anything printed.
 #[allow(clippy::too_many_arguments)]
@@ -641,8 +868,16 @@ pub fn tile_blocking_with_meta(
     gen: u64,
     priority: f32,
 ) -> Result<Vec<u8>, String> {
-    let (tx, rx) = mpsc::channel();
     let mb = mailbox()?;
+    // Fast hit on speculative Page 0 render started inside `open_pdf_fast`!
+    if page == 0 {
+        if let Some((slot, rx, ry)) = mb.find_spec(&key, scale, x, y, w, h, sharpen) {
+            if let Some(Ok(px)) = slot.wait_and_crop(rx, ry, w, h) {
+                return Ok(px);
+            }
+        }
+    }
+    let (tx, rx) = mpsc::channel();
     mb.push_render(RenderJob {
         key,
         page,
@@ -655,7 +890,8 @@ pub fn tile_blocking_with_meta(
         gen,
         priority,
         seq: 0,
-        reply: tx,
+        reply: Some(tx),
+        spec_slot: None,
     })?;
     // Lazily spin up child worker processes once concurrent render bursts happen.
     if let Ok(st) = mb.state.lock() {
@@ -664,11 +900,14 @@ pub fn tile_blocking_with_meta(
             mb.maybe_spawn_workers();
         }
     }
-    let px = recv(rx)?;
-    // Here, not on the PDFium thread: that one thread renders every tile in
-    // turn, and sharpening there held each tile up behind the last one's.
-    // On the caller's thread it runs while PDFium is already drawing the next.
-    Ok(if sharpen { sharpened(&px, w as usize + 2, h as usize + 2) } else { px })
+    let tile = recv(rx)?;
+    if sharpen && !tile.already_sharpened {
+        let out = sharpened(&tile.px, w as usize + 2, h as usize + 2);
+        return_scratch_buf(tile.px);
+        Ok(out)
+    } else {
+        Ok(tile.px)
+    }
 }
 
 /// Retrieve the solid/non-solid image classification computed on open for `key`
@@ -677,11 +916,19 @@ pub fn image_solid_cache_for(key: &str) -> Option<Arc<ImageSolidCache>> {
     mailbox().ok()?.get_solid_cache(key)
 }
 
-/// Retrieve the original in-memory PDF bytes of an open renderer document (zero copy).
+/// Retrieve the original PDF bytes of an open renderer document (zero-copy RAM
+/// hit when hydrated, or reads from the original disk path on the caller's
+/// blocking thread without stalling PDFium).
 pub fn doc_bytes_blocking(key: &str) -> Result<Arc<Vec<u8>>, String> {
     let (tx, rx) = mpsc::channel();
     mailbox()?.push_control(ControlJob::DocBytes { key: key.to_string(), reply: tx })?;
-    recv(rx)
+    match recv(rx)? {
+        DocBytesReply::Mem(arc) => Ok(arc),
+        DocBytesReply::Disk(path) => {
+            let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+            Ok(Arc::new(bytes))
+        }
+    }
 }
 
 /// Fast displayed (post-`/Rotate`) page dimensions in PDF points for an open PDFium doc.
@@ -829,24 +1076,46 @@ async fn off_thread<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + S
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
 }
 
+#[allow(dead_code)]
+enum PdfBacking {
+    Mem(Arc<Vec<u8>>),
+    File(LazyFileBacking),
+}
+
 struct PdfHandle {
     handle: FPDF_DOCUMENT,
-    /// PDFium reads from this buffer for as long as the document is open
-    /// (`FPDF_LoadMemDocument64` does not copy), so it lives exactly as long.
-    _bytes: Arc<Vec<u8>>,
+    /// Backing storage kept alive strictly until AFTER `FPDF_CloseDocument`.
+    backing: PdfBacking,
     /// Most recently used last.
     pages: Vec<(i32, FPDF_PAGE)>,
 }
 
 impl PdfHandle {
     fn new(lib: &dyn PdfiumLibraryBindings, bytes: Arc<Vec<u8>>) -> Result<(Self, u32), String> {
+        Self::new_with_code(lib, bytes).map_err(|(_, msg)| msg)
+    }
+
+    fn new_with_code(lib: &dyn PdfiumLibraryBindings, bytes: Arc<Vec<u8>>) -> Result<(Self, u32), (u64, String)> {
         let handle = unsafe { lib.FPDF_LoadMemDocument64(&bytes, None) };
         if handle.is_null() {
-            let code = unsafe { lib.FPDF_GetLastError() };
-            return Err(format!("PDFium could not open the document (error {code})"));
+            let code = unsafe { lib.FPDF_GetLastError() } as u64;
+            return Err((code, format!("PDFium could not open the document (error {code})")));
         }
         let count = unsafe { lib.FPDF_GetPageCount(handle) }.max(0) as u32;
-        Ok((Self { handle, _bytes: bytes, pages: Vec::new() }, count))
+        Ok((Self { handle, backing: PdfBacking::Mem(bytes), pages: Vec::new() }, count))
+    }
+
+    fn open_file_lazy(lib: &dyn PdfiumLibraryBindings, path: &Path) -> Result<(Self, u32, usize), (u64, String)> {
+        let (handle, backing, byte_len) = open_lazy_file_doc(lib, path)?;
+        let count = unsafe { lib.FPDF_GetPageCount(handle) }.max(0) as u32;
+        Ok((Self { handle, backing: PdfBacking::File(backing), pages: Vec::new() }, count, byte_len))
+    }
+
+    fn mem_bytes(&self) -> Option<Arc<Vec<u8>>> {
+        match &self.backing {
+            PdfBacking::Mem(b) => Some(Arc::clone(b)),
+            PdfBacking::File(_) => None,
+        }
     }
 
     fn close(self, lib: &dyn PdfiumLibraryBindings) {
@@ -856,6 +1125,8 @@ impl PdfHandle {
             }
             lib.FPDF_CloseDocument(self.handle);
         }
+        // `self.backing` drops here — strictly AFTER `FPDF_CloseDocument`.
+        drop(self.backing);
     }
 
     fn page_handle(&mut self, lib: &dyn PdfiumLibraryBindings, index: i32) -> Result<FPDF_PAGE, String> {
@@ -879,28 +1150,52 @@ impl PdfHandle {
 
 struct Doc {
     doc_gen: u64,
-    /// Bumped on every bytes update (`Open`, `AttachOpt`, `SetOcgs`) so child
-    /// worker processes know when to re-sync their display PDF copy.
+    /// Bumped on every bytes update (`Open`, `AttachBytes`, `AttachOpt`, `SetOcgs`)
+    /// so child worker processes know when to re-sync their display PDF copy.
     shared_gen: u64,
     page_count: u32,
-    /// Original unoptimised bytes, kept via `Arc` so OCG layer switches and
-    /// native Rust analysis tools (snap/photo-quads) can read them cleanly.
-    orig_bytes: Arc<Vec<u8>>,
-    /// Full-resolution handle (starts as original bytes, upgraded in-place to
-    /// lossless-optimised bytes if solid images / redundant SMasks are found).
+    /// Original unoptimised bytes when resident in RAM (`None` only briefly while
+    /// lazily opened from `disk_path` before background hydration attaches them).
+    orig_bytes: Option<Arc<Vec<u8>>>,
+    /// Original file path on disk (for lazy open before hydration completes).
+    disk_path: Option<PathBuf>,
+    /// Full-resolution handle (starts as lazy file or original bytes, upgraded
+    /// in-place to lossless-optimised bytes if solid images / redundant SMasks are found).
     full: PdfHandle,
     /// Optional low/medium-zoom mipmap proxy handle with pre-downsampled raw
     /// pixels for oversampled raster images.
     mipmap: Option<PdfHandle>,
     /// Signalled when the background display optimiser finishes (or decides no
-    /// optimisation is needed), so the first render of a heavy document can
-    /// briefly wait for it instead of spending 600ms+ on an unoptimised tile.
+    /// optimisation is needed).
     opt_done: Arc<(Mutex<bool>, Condvar)>,
-    opt_waited: bool,
+    /// Bounded wait budget for the very first tile (`None` = render immediately
+    /// with 0 ms wait while the optimiser finishes asynchronously).
+    opt_wait_budget: Option<Duration>,
     opt_cancel: Arc<AtomicBool>,
 }
 
 impl Doc {
+    fn orig_bytes_or_read(&self) -> Result<Arc<Vec<u8>>, String> {
+        if let Some(ref b) = self.orig_bytes {
+            return Ok(Arc::clone(b));
+        }
+        if let Some(ref p) = self.disk_path {
+            let raw = std::fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+            return Ok(Arc::new(raw));
+        }
+        Err("document bytes unavailable".into())
+    }
+
+    fn publish_snapshot(&self, key: &str, mailbox: &Mailbox) {
+        let gen = self.doc_gen * 1000 + self.shared_gen;
+        if let Some(fb) = self.full.mem_bytes() {
+            let mb = self.mipmap.as_ref().and_then(|m| m.mem_bytes());
+            mailbox.publish_doc(key, SharedDoc::new(gen, fb, mb));
+        } else if let Some(ref p) = self.disk_path {
+            mailbox.publish_doc(key, SharedDoc::from_disk_path(gen, p.clone()));
+        }
+    }
+
     fn close(self, lib: &dyn PdfiumLibraryBindings) {
         self.opt_cancel.store(true, Ordering::Relaxed);
         self.full.close(lib);
@@ -917,6 +1212,7 @@ fn run(lib: Box<dyn PdfiumLibraryBindings>, mailbox: Arc<Mailbox>) {
 
     let apply_control = |job: ControlJob, docs: &mut HashMap<String, Doc>, next_doc_gen: &mut u64| match job {
         ControlJob::Open { key, bytes, reply } => {
+            mailbox.clear_spec(&key);
             if let Some(old) = docs.remove(&key) {
                 old.close(lib.as_ref());
             }
@@ -924,47 +1220,181 @@ fn run(lib: Box<dyn PdfiumLibraryBindings>, mailbox: Arc<Mailbox>) {
                 Ok((full, count)) => {
                     let doc_gen = *next_doc_gen;
                     *next_doc_gen += 1;
-                    let opt_done = Arc::new((Mutex::new(false), Condvar::new()));
-                    let opt_cancel = Arc::new(AtomicBool::new(false));
-                    let orig_bytes = Arc::clone(&bytes);
-                    let should_opt = bytes.len() <= OPT_MAX_INPUT_BYTES && prescan_has_heavy_images(&bytes);
-                    if should_opt {
-                        spawn_display_optimizer(
-                            key.clone(),
-                            doc_gen,
-                            bytes,
-                            Arc::clone(&mailbox),
-                            Arc::clone(&opt_done),
-                            Arc::clone(&opt_cancel),
-                        );
-                    } else if let Ok(mut done) = opt_done.0.lock() {
-                        *done = true;
-                    }
-                    let shared_bytes = Arc::clone(&full._bytes);
-                    docs.insert(
-                        key.clone(),
-                        Doc {
-                            doc_gen,
-                            shared_gen: 1,
-                            page_count: count,
-                            orig_bytes,
-                            full,
-                            mipmap: None,
-                            opt_done,
-                            opt_waited: !should_opt,
-                            opt_cancel,
-                        },
-                    );
-                    mailbox.publish_doc(
-                        &key,
-                        SharedDoc::new(doc_gen * 1000 + 1, shared_bytes, None),
-                    );
+                    let (opt_done, opt_cancel, opt_wait_budget) =
+                        start_opt_for_doc(&key, doc_gen, &bytes, &mailbox, true);
+                    let doc = Doc {
+                        doc_gen,
+                        shared_gen: 1,
+                        page_count: count,
+                        orig_bytes: Some(bytes),
+                        disk_path: None,
+                        full,
+                        mipmap: None,
+                        opt_done,
+                        opt_wait_budget,
+                        opt_cancel,
+                    };
+                    doc.publish_snapshot(&key, &mailbox);
+                    docs.insert(key, doc);
                     let _ = reply.send(Ok(count));
                 }
                 Err(e) => {
                     let _ = reply.send(Err(e));
                 }
             }
+        }
+        ControlJob::OpenFastPath { key, path, prefetch, reply } => {
+            mailbox.clear_spec(&key);
+            if let Some(old) = docs.remove(&key) {
+                old.close(lib.as_ref());
+            }
+            match PdfHandle::open_file_lazy(lib.as_ref(), &path) {
+                Ok((mut full, count, byte_length)) => {
+                    // Pre-warm page 0 in PDFium's page cache and read its exact
+                    // `/Rotate` so Page 0 renders with zero content-stream cold parse.
+                    let page0_rot = if count > 0 {
+                        if let Ok(p0) = full.page_handle(lib.as_ref(), 0) {
+                            unsafe { (lib.FPDFPage_GetRotation(p0).rem_euclid(4)) * 90 }
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    let info = extract_doc_info_fast(lib.as_ref(), full.handle, count, page0_rot);
+                    let doc_gen = *next_doc_gen;
+                    *next_doc_gen += 1;
+                    let opt_done = Arc::new((Mutex::new(true), Condvar::new()));
+                    let opt_cancel = Arc::new(AtomicBool::new(false));
+
+                    // Speculatively start rasterising Page 0 at the exact fit-page
+                    // scale in parallel while `info` crosses IPC and React mounts!
+                    if let Some(hint) = prefetch {
+                        if count > 0 && hint.avail_w > 16.0 && hint.avail_h > 16.0 && hint.dpr > 0.0 {
+                            let sz0 = &info.page_sizes[0];
+                            let swapped = page0_rot == 90 || page0_rot == 270;
+                            let pt_w = (if swapped { sz0.h } else { sz0.w }).max(1.0) as f32;
+                            let pt_h = (if swapped { sz0.w } else { sz0.h }).max(1.0) as f32;
+                            let z = (hint.avail_w / pt_w).min(hint.avail_h / pt_h).clamp(0.01, 64.0);
+                            let exact_scale = z * hint.dpr;
+                            let dev_w = (pt_w * exact_scale).ceil().max(1.0) as u32;
+                            let dev_h = (pt_h * exact_scale).ceil().max(1.0) as u32;
+                            if dev_w <= 4096 && dev_h <= 4096 && (dev_w as u64) * (dev_h as u64) <= 10_000_000 {
+                                let slot = SpecSlot::new(exact_scale, dev_w, dev_h, hint.sharpen);
+                                mailbox.register_spec(&key, Arc::clone(&slot));
+                                let _ = mailbox.push_render(RenderJob {
+                                    key: key.clone(),
+                                    page: 0,
+                                    scale: exact_scale,
+                                    x: 0.0,
+                                    y: 0.0,
+                                    w: dev_w,
+                                    h: dev_h,
+                                    sharpen: hint.sharpen,
+                                    gen: 0,
+                                    priority: -10.0,
+                                    seq: 0,
+                                    reply: None,
+                                    spec_slot: Some(slot),
+                                });
+                            }
+                        }
+                    }
+
+                    let doc = Doc {
+                        doc_gen,
+                        shared_gen: 1,
+                        page_count: count,
+                        orig_bytes: None,
+                        disk_path: Some(path),
+                        full,
+                        mipmap: None,
+                        opt_done,
+                        opt_wait_budget: None,
+                        opt_cancel,
+                    };
+                    doc.publish_snapshot(&key, &mailbox);
+                    docs.insert(key, doc);
+                    let _ = reply.send(Ok(OpenFastOutcome::Opened { info, byte_length }));
+                }
+                Err((code, msg)) => {
+                    if code == FPDF_ERR_PASSWORD {
+                        let byte_length = std::fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(0);
+                        let _ = reply.send(Ok(OpenFastOutcome::Locked { byte_length }));
+                    } else {
+                        let _ = reply.send(Err(msg));
+                    }
+                }
+            }
+        }
+        ControlJob::AttachBytes { key, bytes, reply } => {
+            let out = match docs.get_mut(&key) {
+                Some(doc) => match PdfHandle::new(lib.as_ref(), Arc::clone(&bytes)) {
+                    Ok((new_full, count)) if count == doc.page_count => {
+                        let old_full = std::mem::replace(&mut doc.full, new_full);
+                        old_full.close(lib.as_ref());
+                        doc.orig_bytes = Some(Arc::clone(&bytes));
+                        doc.disk_path = None;
+                        // Kick off display optimiser completely asynchronously (0 ms wait).
+                        let (opt_done, opt_cancel, _) =
+                            start_opt_for_doc(&key, doc.doc_gen, &bytes, &mailbox, false);
+                        doc.opt_done = opt_done;
+                        doc.opt_cancel = opt_cancel;
+                        doc.opt_wait_budget = None;
+                        doc.shared_gen += 1;
+                        doc.publish_snapshot(&key, &mailbox);
+                        // Wake idle workers to release their lazy on-disk file handle immediately.
+                        mailbox.notify_workers_close(&key);
+                        Ok(true)
+                    }
+                    Ok((h, _)) => {
+                        h.close(lib.as_ref());
+                        Err("attach bytes changed page count".into())
+                    }
+                    Err(e) => Err(e),
+                },
+                None => Ok(false),
+            };
+            let _ = reply.send(out);
+        }
+        ControlJob::SwapBytes { key, bytes, reply } => {
+            mailbox.clear_spec(&key);
+            let out = match docs.get_mut(&key) {
+                Some(doc) => match PdfHandle::new(lib.as_ref(), Arc::clone(&bytes)) {
+                    Ok((new_full, count)) if count == doc.page_count => {
+                        doc.opt_cancel.store(true, Ordering::Relaxed);
+                        let old_full = std::mem::replace(&mut doc.full, new_full);
+                        old_full.close(lib.as_ref());
+                        if let Some(old_mip) = doc.mipmap.take() {
+                            old_mip.close(lib.as_ref());
+                        }
+                        let new_gen = *next_doc_gen;
+                        *next_doc_gen += 1;
+                        doc.doc_gen = new_gen;
+                        doc.orig_bytes = Some(Arc::clone(&bytes));
+                        doc.disk_path = None;
+                        let (opt_done, opt_cancel, _) =
+                            start_opt_for_doc(&key, new_gen, &bytes, &mailbox, false);
+                        doc.opt_done = opt_done;
+                        doc.opt_cancel = opt_cancel;
+                        doc.opt_wait_budget = None;
+                        doc.shared_gen += 1;
+                        doc.publish_snapshot(&key, &mailbox);
+                        mailbox.notify_workers_close(&key);
+                        let mut budget = 10_000usize;
+                        let clean_outline =
+                            read_bookmarks(lib.as_ref(), doc.full.handle, std::ptr::null_mut(), 0, &mut budget);
+                        Ok(Some(clean_outline))
+                    }
+                    Ok((h, _)) => {
+                        h.close(lib.as_ref());
+                        Err("annotation strip changed page count".into())
+                    }
+                    Err(e) => Err(e),
+                },
+                None => Ok(None),
+            };
+            let _ = reply.send(out);
         }
         ControlJob::Close { key } => {
             mailbox.unpublish_doc(&key);
@@ -1003,19 +1433,14 @@ fn run(lib: Box<dyn PdfiumLibraryBindings>, mailbox: Arc<Mailbox>) {
             }
             if changed {
                 doc.shared_gen += 1;
-                mailbox.publish_doc(
-                    &key,
-                    SharedDoc::new(
-                        doc.doc_gen * 1000 + doc.shared_gen,
-                        Arc::clone(&doc.full._bytes),
-                        doc.mipmap.as_ref().map(|m| Arc::clone(&m._bytes)),
-                    ),
-                );
+                doc.publish_snapshot(&key, &mailbox);
             }
         }
         ControlJob::DocInfo { key, reply } => {
             let out = match docs.get(&key) {
-                Some(doc) => Ok(extract_doc_info(lib.as_ref(), doc.full.handle, doc.page_count, &doc.orig_bytes)),
+                Some(doc) => doc
+                    .orig_bytes_or_read()
+                    .map(|b| extract_doc_info(lib.as_ref(), doc.full.handle, doc.page_count, &b)),
                 None => Err("document not open in the renderer".into()),
             };
             let _ = reply.send(out);
@@ -1119,12 +1544,18 @@ fn run(lib: Box<dyn PdfiumLibraryBindings>, mailbox: Arc<Mailbox>) {
             let _ = reply.send(out);
         }
         ControlJob::SetOcgs { key, hidden_ids, reply } => {
+            mailbox.clear_spec(&key);
             let out = match docs.get_mut(&key) {
                 Some(doc) => {
-                    let rebuilt = if hidden_ids.is_empty() {
-                        Ok(Arc::clone(&doc.orig_bytes))
-                    } else {
-                        rewrite_ocg_visibility(&doc.orig_bytes, &hidden_ids).map(Arc::new)
+                    let rebuilt = match doc.orig_bytes_or_read() {
+                        Ok(orig) => {
+                            if hidden_ids.is_empty() {
+                                Ok(orig)
+                            } else {
+                                rewrite_ocg_visibility(&orig, &hidden_ids).map(Arc::new)
+                            }
+                        }
+                        Err(e) => Err(e),
                     };
                     match rebuilt {
                         Ok(new_bytes) => match PdfHandle::new(lib.as_ref(), Arc::clone(&new_bytes)) {
@@ -1139,33 +1570,13 @@ fn run(lib: Box<dyn PdfiumLibraryBindings>, mailbox: Arc<Mailbox>) {
                                 let new_gen = *next_doc_gen;
                                 *next_doc_gen += 1;
                                 doc.doc_gen = new_gen;
-                                let opt_done = Arc::new((Mutex::new(false), Condvar::new()));
-                                let opt_cancel = Arc::new(AtomicBool::new(false));
-                                let should_opt = new_bytes.len() <= OPT_MAX_INPUT_BYTES && prescan_has_heavy_images(&new_bytes);
-                                if should_opt {
-                                    spawn_display_optimizer(
-                                        key.clone(),
-                                        new_gen,
-                                        new_bytes,
-                                        Arc::clone(&mailbox),
-                                        Arc::clone(&opt_done),
-                                        Arc::clone(&opt_cancel),
-                                    );
-                                } else if let Ok(mut done) = opt_done.0.lock() {
-                                    *done = true;
-                                }
+                                let (opt_done, opt_cancel, opt_wait_budget) =
+                                    start_opt_for_doc(&key, new_gen, &new_bytes, &mailbox, true);
                                 doc.opt_done = opt_done;
                                 doc.opt_cancel = opt_cancel;
-                                doc.opt_waited = !should_opt;
+                                doc.opt_wait_budget = opt_wait_budget;
                                 doc.shared_gen += 1;
-                                mailbox.publish_doc(
-                                    &key,
-                                    SharedDoc::new(
-                                        doc.doc_gen * 1000 + doc.shared_gen,
-                                        Arc::clone(&doc.full._bytes),
-                                        None,
-                                    ),
-                                );
+                                doc.publish_snapshot(&key, &mailbox);
                                 Ok(())
                             }
                             Ok((h, _)) => {
@@ -1183,7 +1594,15 @@ fn run(lib: Box<dyn PdfiumLibraryBindings>, mailbox: Arc<Mailbox>) {
         }
         ControlJob::DocBytes { key, reply } => {
             let out = match docs.get(&key) {
-                Some(doc) => Ok(Arc::clone(&doc.orig_bytes)),
+                Some(doc) => {
+                    if let Some(ref b) = doc.orig_bytes {
+                        Ok(DocBytesReply::Mem(Arc::clone(b)))
+                    } else if let Some(ref p) = doc.disk_path {
+                        Ok(DocBytesReply::Disk(p.clone()))
+                    } else {
+                        Err("document bytes unavailable".into())
+                    }
+                }
                 None => Err("document not open in the renderer".into()),
             };
             let _ = reply.send(out);
@@ -1216,20 +1635,20 @@ fn run(lib: Box<dyn PdfiumLibraryBindings>, mailbox: Arc<Mailbox>) {
             PoppedJob::Control(c) => apply_control(c, &mut docs, &mut next_doc_gen),
             PoppedJob::Render(job) => {
                 if mailbox.is_stale(&job.key, job.page, job.gen) {
-                    let _ = job.reply.send(Err(CANCELLED_ERR.into()));
+                    job.fail(CANCELLED_ERR.into());
                     continue;
                 }
                 mailbox.set_primary_busy(true);
-                // On the very first tile of a heavy-image document, give the
-                // background optimiser a brief bounded window to finish so we
-                // don't burn 600ms+ rendering an unoptimised tile.
+                // Wait briefly on Tile 1 ONLY when a warm `.fxopt` disk cache hit
+                // exists (~5–15 ms) or a compact file shows genuine BIM-style SMask
+                // explosion; normal PDFs and large cold files render immediately
+                // with 0 ms wait while the optimiser finishes asynchronously.
                 if let Some(doc) = docs.get_mut(&job.key) {
-                    if !doc.opt_waited {
-                        doc.opt_waited = true;
+                    if let Some(wait_dur) = doc.opt_wait_budget.take() {
                         let (lock, cv) = &*doc.opt_done;
                         if let Ok(guard) = lock.lock() {
                             if !*guard {
-                                let _ = cv.wait_timeout_while(guard, OPT_FIRST_TILE_WAIT, |done| !*done);
+                                let _ = cv.wait_timeout_while(guard, wait_dur, |done| !*done);
                             }
                         }
                         // Drain any AttachOpt (or Close) that just landed!
@@ -1240,7 +1659,7 @@ fn run(lib: Box<dyn PdfiumLibraryBindings>, mailbox: Arc<Mailbox>) {
                 }
                 if mailbox.is_stale(&job.key, job.page, job.gen) {
                     mailbox.set_primary_busy(false);
-                    let _ = job.reply.send(Err(CANCELLED_ERR.into()));
+                    job.fail(CANCELLED_ERR.into());
                     continue;
                 }
                 let out = match docs.get_mut(&job.key) {
@@ -1252,7 +1671,7 @@ fn run(lib: Box<dyn PdfiumLibraryBindings>, mailbox: Arc<Mailbox>) {
                         };
                         // A pixel of margin all round, so the blur at a tile's edge sees
                         // the same neighbours as one in the middle; without it every tile
-                        // boundary would show as a seam. Sharpened by `tile_blocking`.
+                        // boundary would show as a seam.
                         if job.sharpen {
                             render(lib.as_ref(), handle, job.page, job.scale, job.x - 1.0, job.y - 1.0, job.w + 2, job.h + 2)
                         } else {
@@ -1262,7 +1681,28 @@ fn run(lib: Box<dyn PdfiumLibraryBindings>, mailbox: Arc<Mailbox>) {
                     None => Err("document not open in the renderer".into()),
                 };
                 mailbox.set_primary_busy(false);
-                let _ = job.reply.send(out);
+                if let Some(slot) = job.spec_slot {
+                    match out {
+                        Ok(raw) => {
+                            if job.sharpen {
+                                // Run sharpening on our persistent pool off the PDFium thread?
+                                // Even inline with `SHARPEN_POOL`, 2 MP takes ~1–2 ms and
+                                // completes the speculative slot immediately.
+                                let sharp_px = sharpened(&raw, job.w as usize + 2, job.h as usize + 2);
+                                return_scratch_buf(raw);
+                                slot.finish(Ok(sharp_px));
+                            } else {
+                                slot.finish(Ok(raw));
+                            }
+                        }
+                        Err(e) => slot.finish(Err(e)),
+                    }
+                } else if let Some(tx) = job.reply {
+                    let _ = tx.send(out.map(|px| RenderedTile {
+                        px,
+                        already_sharpened: false,
+                    }));
+                }
             }
         }
     }
@@ -1286,12 +1726,15 @@ fn run_worker_driver(wid: usize, lib_path: PathBuf, mailbox: Arc<Mailbox>) {
     let mut closed_cursor = 0u64;
     let mut respawns = 0usize;
 
-    while let Some(job) = mailbox.pop_worker_render() {
+    while let Some(maybe_job) = mailbox.pop_worker_render(closed_cursor) {
         for closed_key in mailbox.closed_since(&mut closed_cursor) {
             client.close_doc(&closed_key);
         }
+        let Some(job) = maybe_job else {
+            continue;
+        };
         if mailbox.is_stale(&job.key, job.page, job.gen) {
-            let _ = job.reply.send(Err(CANCELLED_ERR.into()));
+            job.fail(CANCELLED_ERR.into());
             continue;
         }
         let Some(snap) = mailbox.get_shared_doc(&job.key) else {
@@ -1305,20 +1748,31 @@ fn run_worker_driver(wid: usize, lib_path: PathBuf, mailbox: Arc<Mailbox>) {
             0u8
         };
 
-        let (rx, ry, rw, rh) = if job.sharpen {
-            (job.x - 1.0, job.y - 1.0, job.w + 2, job.h + 2)
-        } else {
-            (job.x, job.y, job.w, job.h)
-        };
-
         let sync_res = client.ensure_synced_doc(&job.key, variant, &snap);
         let tile_res = match sync_res {
-            Ok(()) => client.render_tile(&job.key, variant, job.page, job.scale, rx, ry, rw, rh),
+            Ok(()) => client.render_tile(
+                &job.key,
+                variant,
+                job.page,
+                job.scale,
+                job.x,
+                job.y,
+                job.w,
+                job.h,
+                job.sharpen,
+            ),
             Err(e) => Err(e),
         };
         match tile_res {
             Ok(px) => {
-                let _ = job.reply.send(Ok(px));
+                if let Some(slot) = job.spec_slot {
+                    slot.finish(Ok(px));
+                } else if let Some(tx) = job.reply {
+                    let _ = tx.send(Ok(RenderedTile {
+                        px,
+                        already_sharpened: job.sharpen,
+                    }));
+                }
             }
             Err(_) => {
                 // Worker pipe broke or child crashed: seamlessly hand the tile back
@@ -1332,6 +1786,51 @@ fn run_worker_driver(wid: usize, lib_path: PathBuf, mailbox: Arc<Mailbox>) {
                     Ok(c) => client = c,
                     Err(_) => return,
                 }
+            }
+        }
+    }
+}
+
+/// Bounded scratch buffer pool so PDFium render buffers (up to 16 MB each) reuse
+/// pre-faulted physical RAM instead of hitting kernel `mmap`/page-fault/`munmap`
+/// on every tile.
+static SCRATCH_POOL: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+const SCRATCH_POOL_MAX_BUFS: usize = 4;
+const SCRATCH_POOL_MAX_CAP: usize = 20 * 1024 * 1024;
+
+fn take_white_buf(len: usize) -> Vec<u8> {
+    let pool = SCRATCH_POOL.get_or_init(|| Mutex::new(Vec::with_capacity(SCRATCH_POOL_MAX_BUFS)));
+    let recycled = pool.lock().ok().and_then(|mut v| {
+        // Pick the smallest cached buffer that already fits `len` (zero realloc).
+        let best = v
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.capacity() >= len)
+            .min_by_key(|(_, b)| b.capacity())
+            .map(|(i, _)| i);
+        best.map(|i| v.swap_remove(i))
+    });
+    match recycled {
+        Some(mut buf) => {
+            buf.clear();
+            buf.resize(len, 255);
+            buf
+        }
+        None => vec![255u8; len],
+    }
+}
+
+fn return_scratch_buf(buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > SCRATCH_POOL_MAX_CAP {
+        return;
+    }
+    let pool = SCRATCH_POOL.get_or_init(|| Mutex::new(Vec::with_capacity(SCRATCH_POOL_MAX_BUFS)));
+    if let Ok(mut v) = pool.lock() {
+        if v.len() < SCRATCH_POOL_MAX_BUFS {
+            v.push(buf);
+        } else if let Some((min_i, min_cap)) = v.iter().enumerate().min_by_key(|(_, b)| b.capacity()).map(|(i, b)| (i, b.capacity())) {
+            if buf.capacity() > min_cap {
+                v[min_i] = buf;
             }
         }
     }
@@ -1356,10 +1855,8 @@ fn render(
     }
     let p = doc.page_handle(lib, page)?;
     let stride = w as usize * 4;
-    // Initialise straight to opaque white (0xFF in every RGBA/BGRA byte) in one
-    // memset instead of zero-filling + `FPDFBitmap_FillRect` (saves a full 16MB
-    // memory pass per 2048px tile).
-    let mut buf = vec![255u8; stride * h as usize];
+    // Reuse a pre-faulted scratch buffer and fill opaque white (0xFF) in one pass.
+    let mut buf = take_white_buf(stride * h as usize);
     unsafe {
         let bmp = lib.FPDFBitmap_CreateEx(w as i32, h as i32, FPDF_BITMAP_BGRA, buf.as_mut_ptr() as *mut c_void, stride as i32);
         if bmp.is_null() {
@@ -1377,12 +1874,23 @@ fn render(
 
 // ------------------------------------------------------------------ display-only PDF accelerator
 
+struct PrescanProfile {
+    /// Whether the background display optimiser should inspect this document.
+    should_opt: bool,
+    /// Clear BIM-style raster explosion (many soft masks / dozens of JPEGs) where
+    /// a brief bounded first-tile wait beats rendering an unoptimised 600-DPI sheet.
+    cold_heavy: bool,
+}
+
 /// Sub-millisecond raw-byte scan: skip `lopdf` parsing altogether on pure
-/// vector sheets that carry no soft masks and few/no raster images.
-fn prescan_has_heavy_images(bytes: &[u8]) -> bool {
+/// vector sheets that carry no soft masks and few/no raster images, and
+/// separate ordinary PDFs from heavy BIM raster explosions so Page 1 never
+/// stalls waiting on a background optimiser that won't finish in time.
+fn prescan_image_profile(bytes: &[u8]) -> PrescanProfile {
     let mut images = 0usize;
     let mut smasks = 0usize;
     let mut dcts = 0usize;
+    let mut has_objstm = false;
     let mut i = 0;
     let len = bytes.len();
     while i + 6 < len {
@@ -1404,17 +1912,65 @@ fn prescan_has_heavy_images(bytes: &[u8]) -> bool {
                 continue;
             }
             if rest.starts_with(b"/ObjStm") {
-                // Compressed object streams hide dictionary names; let lopdf inspect if file is >= 128KB
-                if len >= 128 * 1024 {
-                    return true;
-                }
+                has_objstm = true;
                 i += 7;
                 continue;
             }
         }
         i += 1;
     }
-    smasks > 0 || dcts >= 1 || images >= 4
+    let should_opt = smasks > 0 || dcts >= 1 || images >= 4 || (has_objstm && len >= 128 * 1024);
+    let cold_heavy = smasks >= 16 || (smasks >= 4 && dcts >= 16) || dcts >= 48;
+    PrescanProfile { should_opt, cold_heavy }
+}
+
+fn has_display_cache(bytes: &[u8]) -> bool {
+    if bytes.len() < DISPLAY_OPT_CACHE_MIN_INPUT {
+        return false;
+    }
+    display_opt_cache_dir().join(display_cache_key(bytes)).exists()
+}
+
+fn start_opt_for_doc(
+    key: &str,
+    doc_gen: u64,
+    bytes: &Arc<Vec<u8>>,
+    mailbox: &Arc<Mailbox>,
+    allow_wait: bool,
+) -> (Arc<(Mutex<bool>, Condvar)>, Arc<AtomicBool>, Option<Duration>) {
+    let opt_done = Arc::new((Mutex::new(false), Condvar::new()));
+    let opt_cancel = Arc::new(AtomicBool::new(false));
+    if bytes.len() > OPT_MAX_INPUT_BYTES {
+        if let Ok(mut done) = opt_done.0.lock() {
+            *done = true;
+        }
+        return (opt_done, opt_cancel, None);
+    }
+    let prof = prescan_image_profile(bytes);
+    if !prof.should_opt {
+        if let Ok(mut done) = opt_done.0.lock() {
+            *done = true;
+        }
+        return (opt_done, opt_cancel, None);
+    }
+    let wait_budget = if !allow_wait {
+        None
+    } else if has_display_cache(bytes) {
+        Some(OPT_CACHE_HIT_WAIT)
+    } else if prof.cold_heavy && bytes.len() <= OPT_COLD_WAIT_MAX_BYTES {
+        Some(OPT_COLD_HEAVY_WAIT)
+    } else {
+        None
+    };
+    spawn_display_optimizer(
+        key.to_string(),
+        doc_gen,
+        Arc::clone(bytes),
+        Arc::clone(mailbox),
+        Arc::clone(&opt_done),
+        Arc::clone(&opt_cancel),
+    );
+    (opt_done, opt_cancel, wait_budget)
 }
 
 /// Fast 128-bit + length content digest over 8-byte words (~0.3 ms for 7 MB).
@@ -2606,24 +3162,132 @@ fn build_display_docs(bytes: &[u8], cancel: &AtomicBool) -> Option<DisplayOptRes
 /// Uses a 3-row L1-cache-resident rolling horizontal buffer instead of a whole-
 /// tile intermediate buffer, and short-circuits uniform rows/spans (which make
 /// up 80–95% of engineering sheets) while staying bit-for-bit identical.
+/// Persistent thread pool for [`sharpened_into`] so sharpening never pays OS
+/// `pthread_create`/`pthread_join` overhead on every tile.
+struct SharpenTask {
+    src_ptr: usize,
+    src_len: usize,
+    sw: usize,
+    y0: usize,
+    out_ptr: usize,
+    out_len: usize,
+    remaining: Arc<(Mutex<usize>, Condvar)>,
+}
+
+struct SharpenPool {
+    threads: usize,
+    queue: Mutex<VecDeque<SharpenTask>>,
+    cv: Condvar,
+}
+
+static SHARPEN_POOL: OnceLock<Arc<SharpenPool>> = OnceLock::new();
+
+fn sharpen_pool() -> &'static Arc<SharpenPool> {
+    SHARPEN_POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        // Spawn `workers` persistent helpers alongside the calling thread (total up to 8).
+        let total = cores.clamp(1, 8);
+        let workers = total.saturating_sub(1);
+        let pool = Arc::new(SharpenPool {
+            threads: total,
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+        });
+        for i in 0..workers {
+            let p = Arc::clone(&pool);
+            let _ = std::thread::Builder::new().name(format!("sharpen-{i}")).spawn(move || loop {
+                let task = {
+                    let Ok(mut q) = p.queue.lock() else { return };
+                    while q.is_empty() {
+                        q = match p.cv.wait(q) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    q.pop_front().unwrap()
+                };
+                // SAFETY: Caller blocks on `task.remaining` until every band finishes,
+                // and every band owns a disjoint subslice of `out` while reading immutable `src`.
+                unsafe {
+                    let src = std::slice::from_raw_parts(task.src_ptr as *const u8, task.src_len);
+                    let out = std::slice::from_raw_parts_mut(task.out_ptr as *mut u8, task.out_len);
+                    sharpen_band(src, task.sw, task.y0, out);
+                }
+                let (lock, cv) = &*task.remaining;
+                if let Ok(mut rem) = lock.lock() {
+                    *rem = rem.saturating_sub(1);
+                    if *rem == 0 {
+                        cv.notify_all();
+                    }
+                };
+            });
+        }
+        pool
+    })
+}
+
+/// Write the unsharp-masked interior `(sw-2) × (sh-2)` directly into `out`
+/// (reusable heap buffer OR shared-memory `MmapMut` slot).
+pub fn sharpened_into(src: &[u8], sw: usize, sh: usize, out: &mut [u8]) {
+    let (w, h) = (sw - 2, sh - 2);
+    debug_assert_eq!(out.len(), w * h * 4);
+    if w * h < 65_536 {
+        sharpen_band(src, sw, 0, out);
+        return;
+    }
+    let pool = sharpen_pool();
+    let threads = pool.threads.min(h.div_ceil(64).max(1));
+    if threads <= 1 {
+        sharpen_band(src, sw, 0, out);
+        return;
+    }
+    let band = h.div_ceil(threads);
+    let chunk_bytes = band * w * 4;
+    let total_chunks = out.len().div_ceil(chunk_bytes);
+    if total_chunks <= 1 {
+        sharpen_band(src, sw, 0, out);
+        return;
+    }
+    let helper_count = total_chunks - 1;
+    let remaining = Arc::new((Mutex::new(helper_count), Condvar::new()));
+    let mut chunks = out.chunks_mut(chunk_bytes);
+    let first_chunk = chunks.next().unwrap();
+    {
+        let Ok(mut q) = pool.queue.lock() else {
+            sharpen_band(src, sw, 0, out);
+            return;
+        };
+        for (idx, chunk) in chunks.enumerate() {
+            let i = idx + 1;
+            q.push_back(SharpenTask {
+                src_ptr: src.as_ptr() as usize,
+                src_len: src.len(),
+                sw,
+                y0: i * band,
+                out_ptr: chunk.as_mut_ptr() as usize,
+                out_len: chunk.len(),
+                remaining: Arc::clone(&remaining),
+            });
+        }
+    }
+    pool.cv.notify_all();
+    // Calling thread runs band 0 itself — zero idle wait, maximum core utilisation.
+    sharpen_band(src, sw, 0, first_chunk);
+    let (lock, cv) = &*remaining;
+    if let Ok(mut rem) = lock.lock() {
+        while *rem > 0 {
+            rem = match cv.wait(rem) {
+                Ok(g) => g,
+                Err(_) => break,
+            };
+        }
+    };
+}
+
 pub fn sharpened(src: &[u8], sw: usize, sh: usize) -> Vec<u8> {
     let (w, h) = (sw - 2, sh - 2);
     let mut out = vec![0u8; w * h * 4];
-    if w * h < 65_536 {
-        sharpen_band(src, sw, 0, &mut out);
-        return out;
-    }
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8).min(h.div_ceil(64).max(1));
-    if threads <= 1 {
-        sharpen_band(src, sw, 0, &mut out);
-        return out;
-    }
-    let band = h.div_ceil(threads);
-    std::thread::scope(|scope| {
-        for (i, chunk) in out.chunks_mut(band * w * 4).enumerate() {
-            scope.spawn(move || sharpen_band(src, sw, i * band, chunk));
-        }
-    });
+    sharpened_into(src, sw, sh, &mut out);
     out
 }
 
@@ -2652,18 +3316,26 @@ fn row_uniform_rgb(row: &[u8]) -> Option<[u8; 3]> {
     Some([r0, g0, b0])
 }
 
-/// Compute one horizontal 3-tap Gaussian row `[w * 3]` into `dst`.
+/// Materialise a uniform RGB row into its horizontal blur slot lazily — only
+/// called when an adjacent non-uniform row actually needs to read it.
 #[inline]
-fn horiz_row(row: &[u8], w: usize, dst: &mut [u16]) -> Option<[u8; 3]> {
+fn fill_uniform_ring(rgb: [u8; 3], dst: &mut [u16]) {
+    let (hr, hg, hb) = ((rgb[0] as u16) << 8, (rgb[1] as u16) << 8, (rgb[2] as u16) << 8);
+    for t in dst.chunks_exact_mut(3) {
+        t[0] = hr;
+        t[1] = hg;
+        t[2] = hb;
+    }
+}
+
+/// Inspect one row: if uniform, return `Some(rgb)` WITHOUT touching `dst` (saving
+/// 12 KB of writes per uniform row on engineering sheets!); otherwise compute the
+/// horizontal 3-tap Gaussian directly into `dst`.
+#[inline]
+fn horiz_row_lazy(row: &[u8], w: usize, dst: &mut [u16]) -> Option<[u8; 3]> {
     const A: u32 = 43;
     const B: u32 = 170;
     if let Some(rgb) = row_uniform_rgb(row) {
-        let (hr, hg, hb) = ((rgb[0] as u16) << 8, (rgb[1] as u16) << 8, (rgb[2] as u16) << 8);
-        for t in dst.chunks_exact_mut(3) {
-            t[0] = hr;
-            t[1] = hg;
-            t[2] = hb;
-        }
         return Some(rgb);
     }
     for x in 0..w {
@@ -2691,26 +3363,44 @@ fn sharpen_band(src: &[u8], sw: usize, y0: usize, out: &mut [u8]) {
     // 3-row rolling ring buffer (~36KB for 2048px wide — stays in L1 cache)
     let mut ring = [vec![0u16; hlen], vec![0u16; hlen], vec![0u16; hlen]];
     let mut solid = [None::<[u8; 3]>; 3];
+    let mut ring_filled = [false; 3];
 
-    solid[0] = horiz_row(&src[y0 * row_bytes..(y0 + 1) * row_bytes], w, &mut ring[0]);
-    solid[1] = horiz_row(&src[(y0 + 1) * row_bytes..(y0 + 2) * row_bytes], w, &mut ring[1]);
+    solid[0] = horiz_row_lazy(&src[y0 * row_bytes..(y0 + 1) * row_bytes], w, &mut ring[0]);
+    ring_filled[0] = solid[0].is_none();
+    solid[1] = horiz_row_lazy(&src[(y0 + 1) * row_bytes..(y0 + 2) * row_bytes], w, &mut ring[1]);
+    ring_filled[1] = solid[1].is_none();
 
     for r in 0..rows {
         let i_up = r % 3;
         let i_mid = (r + 1) % 3;
         let i_down = (r + 2) % 3;
         let src_down = &src[(y0 + r + 2) * row_bytes..(y0 + r + 3) * row_bytes];
-        solid[i_down] = horiz_row(src_down, w, &mut ring[i_down]);
+        solid[i_down] = horiz_row_lazy(src_down, w, &mut ring[i_down]);
+        ring_filled[i_down] = solid[i_down].is_none();
 
         let o = &mut out[r * w * 4..(r + 1) * w * 4];
         if let (Some(u), Some(m), Some(d)) = (solid[i_up], solid[i_mid], solid[i_down]) {
             if u == m && m == d {
                 // Flat 3-row background: `blur == v`, so unsharp is a pure fill.
-                let px = [m[0], m[1], m[2], 255];
-                for dst in o.chunks_exact_mut(4) {
-                    dst.copy_from_slice(&px);
+                if m == [255, 255, 255] {
+                    o.fill(255);
+                } else {
+                    let px = [m[0], m[1], m[2], 255];
+                    for dst in o.chunks_exact_mut(4) {
+                        dst.copy_from_slice(&px);
+                    }
                 }
                 continue;
+            }
+        }
+
+        // Lazily fill any uniform neighbour slot now that a non-uniform row needs it.
+        for idx in [i_up, i_mid, i_down] {
+            if !ring_filled[idx] {
+                if let Some(rgb) = solid[idx] {
+                    fill_uniform_ring(rgb, &mut ring[idx]);
+                }
+                ring_filled[idx] = true;
             }
         }
 
@@ -2910,26 +3600,26 @@ mod sharpen_tests {
         // Enqueue gen=1 tiles + a gen=0 base tile
         mb.push_render(RenderJob {
             key: "d1".into(), page: 0, scale: 1.0, x: 0.0, y: 0.0, w: 64, h: 64,
-            sharpen: false, gen: 1, priority: 105.0, seq: 0, reply: tx1,
+            sharpen: false, gen: 1, priority: 105.0, seq: 0, reply: Some(tx1), spec_slot: None,
         }).unwrap();
         mb.push_render(RenderJob {
             key: "d1".into(), page: 0, scale: 1.0, x: 64.0, y: 0.0, w: 64, h: 64,
-            sharpen: false, gen: 1, priority: 101.0, seq: 0, reply: tx2,
+            sharpen: false, gen: 1, priority: 101.0, seq: 0, reply: Some(tx2), spec_slot: None,
         }).unwrap();
         mb.push_render(RenderJob {
             key: "d1".into(), page: 0, scale: 0.5, x: 0.0, y: 0.0, w: 64, h: 64,
-            sharpen: false, gen: 0, priority: 0.0, seq: 0, reply: tx_base,
+            sharpen: false, gen: 0, priority: 0.0, seq: 0, reply: Some(tx_base), spec_slot: None,
         }).unwrap();
 
         // Pushing a gen=2 tile immediately cancels both queued gen=1 tiles,
         // while keeping the gen=0 base tile.
         mb.push_render(RenderJob {
             key: "d1".into(), page: 0, scale: 2.0, x: 0.0, y: 0.0, w: 64, h: 64,
-            sharpen: false, gen: 2, priority: 100.0, seq: 0, reply: tx_new,
+            sharpen: false, gen: 2, priority: 100.0, seq: 0, reply: Some(tx_new), spec_slot: None,
         }).unwrap();
 
-        assert_eq!(rx1.try_recv().unwrap(), Err(CANCELLED_ERR.to_string()));
-        assert_eq!(rx2.try_recv().unwrap(), Err(CANCELLED_ERR.to_string()));
+        assert!(matches!(rx1.try_recv(), Ok(Err(e)) if e == CANCELLED_ERR));
+        assert!(matches!(rx2.try_recv(), Ok(Err(e)) if e == CANCELLED_ERR));
 
         // Control jobs always pop ahead of render jobs; then lowest priority first.
         let (otx, _orx) = mpsc::channel();

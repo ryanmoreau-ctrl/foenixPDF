@@ -1073,7 +1073,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const panel = asSidebarPanel(p.sidebarPanel);
     const dock = panel ? get().panelDock[panel] ?? "left" : "left";
     set({
-      preferences: p.preferences,
+      preferences: { ...DEFAULT_PREFERENCES, ...p.preferences },
       toolDefaults: p.toolDefaults,
       activeProfile: name,
       // Profiles written before toolbars were configurable carry none; leaving

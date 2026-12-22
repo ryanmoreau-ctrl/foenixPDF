@@ -1,5 +1,6 @@
 import { pickScreenColor } from "./commands";
 import { useAppStore } from "../store/appStore";
+import { readCanvasPixels } from "./glCompositor";
 
 // ------------------------------------------------------------------ color math
 
@@ -240,8 +241,7 @@ function sampleWindow(
     for (const ci of canvasIndices) {
       const canvas = stack[ci] as HTMLCanvasElement;
       const rect = canvas.getBoundingClientRect();
-      const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      if (!ctx || rect.width <= 0 || rect.height <= 0 || canvas.width <= 0 || canvas.height <= 0) continue;
+      if (rect.width <= 0 || rect.height <= 0 || canvas.width <= 0 || canvas.height <= 0) continue;
       const fx = ((clientX - rect.left) / rect.width) * canvas.width;
       const fy = ((clientY - rect.top) / rect.height) * canvas.height;
       const cx = Math.max(0, Math.min(canvas.width - 1, Math.floor(fx)));
@@ -258,7 +258,8 @@ function sampleWindow(
         const rw = readX1 - readX;
         const rh = readY1 - readY;
         if (rw > 0 && rh > 0) {
-          const img = ctx.getImageData(readX, readY, rw, rh).data;
+          const img = readCanvasPixels(canvas, readX, readY, rw, rh);
+          if (!img) continue;
           if (!patch) {
             patch = new Uint8ClampedArray(patchSize * patchSize * 4);
             patch.fill(255);

@@ -38,6 +38,8 @@
 import { renderPageFrame, type PDFPageProxy, type RenderHandle } from "./pdfjs";
 import { isNativeCancelled, nativeCancelPage, nativeFor, renderTileNative } from "./nativeRender";
 import { invalidateThumbDoc, invalidateThumbPage, setThumbPrewarmYieldCheck } from "./thumbCache";
+import { notifyGlTileReleased, renderPageGl, resolveRenderBackend, type GlDrawOp } from "./glCompositor";
+import { DEFAULT_PREFERENCES } from "../types";
 
 /**
  * Tile edge in device px.
@@ -127,7 +129,10 @@ export function exactLevel(
   exactRect?: DevRect,
 ): number | undefined {
   const exact = 2 * Math.log2(Math.max(1e-6, dppp));
-  if (Math.abs(level - exact) < 1e-4) return undefined;
+  // With a viewport-tight `exactRect`, still use the exact-slice path even when
+  // `dppp` lands right on a half-octave (100%, 200%, 400%) so we get tight
+  // sharp-first rendering and 100% cache hits against exact prefetched slices.
+  if (!exactRect && Math.abs(level - exact) < 1e-4) return undefined;
   const needPx = exactRect ? exactRect.w * exactRect.h : workingSetPx(ptW, ptH, exact, area);
   return needPx <= pageBudget(docId, page) ? exact : undefined;
 }
@@ -240,6 +245,8 @@ interface Tile {
    * and never counted as covering — until a fresh render replaces it.
    */
   stale?: boolean;
+  /** True when Rust PDFium already baked CPU unsharp-masking into this tile's pixels. */
+  bakedSharp?: boolean;
 }
 
 /** A tile that is in the cache and current. */
@@ -277,14 +284,30 @@ interface ExactSlice {
 const MAX_EXACT_SLICES_PER_PAGE = 4;
 const exactSlices = new Map<string, ExactSlice[]>();
 
-/** Partition a tight device-pixel rect into balanced sub-tiles of at most `TILE` per side. */
-export function partitionExactRect(r: DevRect): { x: number; y: number; w: number; h: number }[] {
+/**
+ * Partition a tight device-pixel rect into balanced sub-tiles of at most `TILE`
+ * per side. When `parallel` is true (native multi-process PDFium pool), large
+ * single-tile or 2-tile views are split into 2 or 4 parallel strips so multiple
+ * PDFium cores rasterise the visible page simultaneously (~1.7×–2.5× faster on
+ * dense CAD sheets with zero seams).
+ */
+export function partitionExactRect(r: DevRect, parallel = false): { x: number; y: number; w: number; h: number }[] {
   const w = Math.max(1, Math.round(r.w));
   const h = Math.max(1, Math.round(r.h));
   const x0 = Math.round(r.x);
   const y0 = Math.round(r.y);
-  const cols = Math.max(1, Math.ceil(w / TILE));
-  const rows = Math.max(1, Math.ceil(h / TILE));
+  let cols = Math.max(1, Math.ceil(w / TILE));
+  let rows = Math.max(1, Math.ceil(h / TILE));
+  if (parallel) {
+    const px = w * h;
+    if (cols * rows === 1 && px >= 1_200_000) {
+      if (w >= h) cols = 2;
+      else rows = 2;
+    } else if (cols * rows === 2 && px >= 3_800_000) {
+      cols = 2;
+      rows = 2;
+    }
+  }
   const cw = Math.ceil(w / cols);
   const ch = Math.ceil(h / rows);
   const out: { x: number; y: number; w: number; h: number }[] = [];
@@ -326,6 +349,7 @@ let clock = 0;
 
 /** Free a tile's pixels now rather than waiting for GC. A released tile reads as width 0. */
 function release(img: HTMLCanvasElement | ImageBitmap): void {
+  notifyGlTileReleased(img);
   if (img instanceof HTMLCanvasElement) {
     img.width = 0;
     img.height = 0;
@@ -342,14 +366,35 @@ export function onTilesChanged(cb: () => void): () => void {
 }
 const notify = () => listeners.forEach((l) => l());
 
-function put(docId: string, page: number, level: number, tx: number, ty: number, canvas: HTMLCanvasElement | ImageBitmap): void {
+const idleListeners = new Set<() => void>();
+/** Notified the instant all foreground (non-prefetch) tiles finish rendering. */
+export function onForegroundIdle(cb: () => void): () => void {
+  idleListeners.add(cb);
+  return () => idleListeners.delete(cb);
+}
+export function isForegroundBusy(): boolean {
+  return fgActive > 0 || queue.some((r) => !r.prefetch);
+}
+
+function put(
+  docId: string,
+  page: number,
+  level: number,
+  tx: number,
+  ty: number,
+  canvas: HTMLCanvasElement | ImageBitmap,
+  bakedSharp = false,
+): void {
   const lk = levelKey(docId, page, level);
   let m = levels.get(lk);
   if (!m) levels.set(lk, (m = new Map()));
   const px = canvas.width * canvas.height;
   const prev = m.get(`${tx}|${ty}`);
-  if (prev) cachedPx -= prev.px;
-  m.set(`${tx}|${ty}`, { canvas, px, used: ++clock });
+  if (prev) {
+    cachedPx -= prev.px;
+    release(prev.canvas);
+  }
+  m.set(`${tx}|${ty}`, { canvas, px, used: ++clock, bakedSharp });
   cachedPx += px;
   evict();
 }
@@ -430,15 +475,18 @@ export function carryTiles(fromDoc: string, toDoc: string, changed?: number[]): 
 }
 
 /**
- * The "Sharpen page" preference, as tiles are rendered (`render.rs` `sharpened`).
- * Only PDFium's tiles are sharpened; a document on the pdf.js fallback is drawn
- * as it always was.
+ * Whether Rust PDFium should bake CPU unsharp-masking into rendered tiles.
+ * When WebGL2 GPU compositing is active, sharpening runs in a <0.2 ms GPU
+ * fragment shader over the stitched framebuffer, so this stays `false` (zero
+ * CPU sharpen pass, zero 2px tile margin in PDFium).
  */
-let sharpenTiles = true;
+let sharpenTiles = resolveRenderBackend(DEFAULT_PREFERENCES.renderBackend) !== "gpu" && DEFAULT_PREFERENCES.sharpen;
 
 /**
- * Follow a change to "Sharpen page". Every tile becomes a stale stand-in rather
- * than going, so the page stays on screen while it is drawn again the new way.
+ * Follow a change to CPU tile sharpening (either toggling "Sharpen page" in CPU
+ * mode, or switching between GPU and CPU rendering while "Sharpen page" is on).
+ * Every tile becomes a stale stand-in rather than going blank while fresh tiles
+ * render the new way.
  */
 export function setTileSharpening(on: boolean): void {
   if (on === sharpenTiles) return;
@@ -446,6 +494,40 @@ export function setTileSharpening(on: boolean): void {
   for (const m of levels.values()) for (const t of m.values()) t.stale = true;
   for (const list of exactSlices.values()) for (const s of list) for (const sub of s.subs) if (sub.tile) sub.tile.stale = true;
   queue = [];
+  notify();
+}
+
+/**
+ * Mark tiles on `pages` (or all pages of `docId` when omitted) as stale
+ * stand-ins rather than dropping them. Used when background hydration strips
+ * adopted annotations in-place: the page stays visible with zero blank flash
+ * while PDFium renders the clean annotation-free replacement pixels.
+ */
+export function markPagesStale(docId: string, pages?: number[]): void {
+  const pageSet = pages && pages.length > 0 ? new Set(pages) : null;
+  for (const [lk, m] of levels) {
+    if (!lk.startsWith(`${docId}|`)) continue;
+    const page = Number(lk.split("|")[1]);
+    if (pageSet && !pageSet.has(page)) continue;
+    for (const t of m.values()) t.stale = true;
+  }
+  for (const [pk, list] of exactSlices) {
+    if (!pk.startsWith(`${docId}|`)) continue;
+    const page = Number(pk.slice(docId.length + 1));
+    if (pageSet && !pageSet.has(page)) continue;
+    for (const s of list) for (const sub of s.subs) if (sub.tile) sub.tile.stale = true;
+  }
+  queue = queue.filter((r) => !(r.docId === docId && (!pageSet || pageSet.has(r.page))));
+  if (pageSet) {
+    for (const p of pageSet) {
+      bumpGen(docId, p);
+      nativeCancelPage(docId, p, nextNativeGen(docId, p));
+      invalidateThumbPage(docId, p);
+    }
+  } else {
+    bumpGen(docId);
+    invalidateThumbDoc(docId);
+  }
   notify();
 }
 
@@ -550,6 +632,7 @@ function nextNativeGen(docId: string, page: number): number {
  */
 let queue: Req[] = [];
 let active = 0;
+let fgActive = 0;
 setThumbPrewarmYieldCheck(() => active > 0 || queue.some((r) => !r.prefetch));
 /**
  * Requests in flight at once. Rust runs a multi-process PDFium worker pool
@@ -594,6 +677,7 @@ function pump(): void {
     if (r.prefetch && (!native || active >= Math.max(1, MAX_CONCURRENT - 1))) return;
     queue.shift();
     active++;
+    if (!r.prefetch) fgActive++;
     inFlight.set(id, null);
     if (!native) jsActive++;
     void (async () => {
@@ -640,6 +724,7 @@ function pump(): void {
           frame = await handle.done;
         }
         if (frame && !queueDropped(r) && r.sharp === sharpenTiles) {
+          const bakedSharp = !js && r.sharp;
           if (r.slice) {
             const pk = `${r.docId}|${r.page}`;
             const activeList = exactSlices.get(pk);
@@ -650,7 +735,7 @@ function pump(): void {
                 cachedPx -= sub.tile.px;
                 release(sub.tile.canvas);
               }
-              sub.tile = { canvas: frame, px, used: ++clock };
+              sub.tile = { canvas: frame, px, used: ++clock, bakedSharp };
               r.slice.ref.used = clock;
               cachedPx += px;
               evict();
@@ -658,7 +743,7 @@ function pump(): void {
               release(frame);
             }
           } else {
-            put(r.docId, r.page, r.level, r.tx, r.ty, frame);
+            put(r.docId, r.page, r.level, r.tx, r.ty, frame, bakedSharp);
           }
           timings.push({ ms: Math.round(performance.now() - t0), level: r.level, at: Math.round(performance.now()), native: !js });
           if (timings.length > 60) timings.shift();
@@ -672,9 +757,13 @@ function pump(): void {
         console.error("tile render failed", e);
       } finally {
         if (js) jsActive--;
+        if (!r.prefetch) fgActive = Math.max(0, fgActive - 1);
         inFlight.delete(id);
         active--;
         pump();
+        if (!r.prefetch && fgActive === 0 && !queue.some((q) => !q.prefetch)) {
+          idleListeners.forEach((cb) => cb());
+        }
       }
     })();
   }
@@ -901,12 +990,24 @@ export function requestTiles(req: TileRequest): void {
     }
   };
 
-  // The whole-page fallback first: it is one small tile and it is what stands in
-  // for every level that has not arrived.
-  want(baseLevel(ptW, ptH), { x: 0, y: 0, w: ptW, h: ptH }, 0, 0);
+  // Sharp-first scheduling for native PDFium exact slices:
+  // When the tight 1:1 viewport slice covers the entire page (fit-page / normal
+  // viewing) or fits in <= 2 sub-tiles, render those exact pixels FIRST (cost 0)
+  // so the VERY FIRST frame painted on screen is razor-sharp with zero blurry-
+  // to-sharp flash — and skip the redundant whole-page base tile whenever the
+  // exact slice already covers the full page (saving ~50% of first-paint work!).
+  // On deep zooms (> 2 sub-tiles), keep the whole-page base tile first (cost 0)
+  // so zooming across a huge sheet always has an immediate fallback pyramid.
   if (directExact && tightRect) {
     const pk = `${docId}|${page}`;
     const exactScale = levelScale(exact);
+    const pageDevW = Math.max(1, Math.ceil(ptW * exactScale));
+    const pageDevH = Math.max(1, Math.ceil(ptH * exactScale));
+    const sliceCoversWholePage =
+      tightRect.x <= 1 &&
+      tightRect.y <= 1 &&
+      tightRect.x + tightRect.w >= pageDevW - 1 &&
+      tightRect.y + tightRect.h >= pageDevH - 1;
     const seenNeed = req.exactSeen ?? tightRect;
     let list = exactSlices.get(pk);
     if (!list) exactSlices.set(pk, (list = []));
@@ -918,7 +1019,7 @@ export function requestTiles(req: TileRequest): void {
       const sliceId = `${exact.toFixed(6)}|${Math.round(tightRect.x)}|${Math.round(tightRect.y)}|${Math.round(tightRect.w)}|${Math.round(tightRect.h)}`;
       let slice = list.find((s) => s.id === sliceId);
       if (!slice) {
-        const parts = partitionExactRect(tightRect);
+        const parts = partitionExactRect(tightRect, true);
         slice = {
           id: sliceId,
           level: exact,
@@ -938,8 +1039,14 @@ export function requestTiles(req: TileRequest): void {
       } else {
         slice.used = ++clock;
       }
+      const sharpFirst = sliceCoversWholePage || slice.subs.length <= 4;
+      if (!sharpFirst) {
+        // Deep zoom (> 2 sub-tiles): queue base fallback first so something paints quickly.
+        want(baseLevel(ptW, ptH), { x: 0, y: 0, w: ptW, h: ptH }, 0, 0);
+      }
       const cx = slice.x + slice.w / 2;
       const cy = slice.y + slice.h / 2;
+      const sliceBias = sharpFirst ? 0 : 100;
       for (let i = 0; i < slice.subs.length; i++) {
         const sub = slice.subs[i];
         if (fresh(sub.tile)) continue;
@@ -957,15 +1064,22 @@ export function requestTiles(req: TileRequest): void {
           sharp: sharpenTiles,
           nativeGen: nGen,
           getPage,
-          cost: 100 + Math.hypot(sub.x + sub.w / 2 - cx, sub.y + sub.h / 2 - cy) / TILE,
+          cost: sliceBias + Math.hypot(sub.x + sub.w / 2 - cx, sub.y + sub.h / 2 - cy) / TILE,
         };
         reqGen.set(r, genOf(docId, page));
         next.push(r);
       }
+      if (sharpFirst && !sliceCoversWholePage) {
+        // Partial-page zoom: keep base fallback queued *behind* the sharp visible tiles
+        // so zooming back out later never hits blank margins.
+        want(baseLevel(ptW, ptH), { x: 0, y: 0, w: ptW, h: ptH }, 250, 0);
+      }
     }
   } else if (directExact) {
+    want(baseLevel(ptW, ptH), { x: 0, y: 0, w: ptW, h: ptH }, 0, 0);
     want(exact, rect, 100, nGen);
   } else {
+    want(baseLevel(ptW, ptH), { x: 0, y: 0, w: ptW, h: ptH }, 0, 0);
     want(level, rect, 100, nGen);
   }
 
@@ -987,14 +1101,18 @@ export interface PrefetchPageTarget {
   page: number;
   ptW: number;
   ptH: number;
-  /** Current CSS zoom scale (CSS px per PDF pt). */
+  /** Target CSS zoom scale (CSS px per PDF pt) for this page. */
   scale: number;
+  /** Viewport width/height in CSS px so tall/zoomed pages prefetch their top visible slice. */
+  viewportW?: number;
+  viewportH?: number;
 }
 
 /**
- * Low-priority background prefetch for adjacent pages (`currentPage ± 1`) on
- * off-thread PDFium. Pre-warms the whole-page base tile (zero blank flash on
- * page turn) plus the display-level tile when it fits cheaply in the cache.
+ * Low-priority background prefetch for adjacent pages (`currentPage + 1, -1, +2`)
+ * on off-thread PDFium. Pre-warms the **exact 1:1 device-pixel slice** so flipping
+ * or scrolling to the next page is a 0 ms synchronous cache hit at native sharpness
+ * (zero blurry-to-sharp pop, zero blank flash).
  */
 export function prefetchPages(docId: string, targets: PrefetchPageTarget[]): void {
   if (nativeFor(docId) !== true) return;
@@ -1003,54 +1121,136 @@ export function prefetchPages(docId: string, targets: PrefetchPageTarget[]): voi
   if (targets.length === 0) return;
 
   const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
-  const maxTilePx = cacheMaxPx() * 0.12;
+  const maxTilePx = cacheMaxPx() * 0.16;
   const next: Req[] = [];
   const dummyGetPage = () => Promise.reject(new Error("prefetch is native-only"));
 
   for (let ti = 0; ti < targets.length; ti++) {
-    const { page, ptW, ptH, scale } = targets[ti];
-    if (ptW <= 0 || ptH <= 0) continue;
+    const { page, ptW, ptH, scale, viewportW, viewportH } = targets[ti];
+    if (ptW <= 0 || ptH <= 0 || !Number.isFinite(scale) || scale <= 0) continue;
     const baseBias = 400 + ti * 40;
+    const exactScale = scale * dpr;
+    const exactLv = 2 * Math.log2(Math.max(1e-6, exactScale));
+    const pageDevW = Math.max(1, Math.ceil(ptW * exactScale));
+    const pageDevH = Math.max(1, Math.ceil(ptH * exactScale));
 
-    const enqueueLevel = (lv: number, bias: number, tileGen: number) => {
-      const ls = levelScale(lv);
+    // Decide the exact 1:1 slice to pre-warm: whole page when it fits in <= 2 tiles
+    // (fit-page / normal view), otherwise the top viewport slice (where goToPage lands).
+    const padDev = Math.round(64 * dpr);
+    let targetRect: DevRect = { x: 0, y: 0, w: pageDevW, h: pageDevH };
+    let coversWhole = true;
+    const fullTiles = Math.ceil(pageDevW / TILE) * Math.ceil(pageDevH / TILE);
+    if (fullTiles > 2 || pageDevW * pageDevH > maxTilePx) {
+      if (viewportW && viewportH && viewportW > 0 && viewportH > 0) {
+        const vw = Math.min(pageDevW, Math.ceil(viewportW * dpr) + padDev * 2);
+        const vh = Math.min(pageDevH, Math.ceil(viewportH * dpr) + padDev * 2);
+        targetRect = { x: 0, y: 0, w: Math.max(1, vw), h: Math.max(1, vh) };
+        coversWhole = targetRect.w >= pageDevW - 1 && targetRect.h >= pageDevH - 1;
+      } else {
+        targetRect = { x: 0, y: 0, w: 0, h: 0 };
+        coversWhole = false;
+      }
+    }
+
+    let enqueuedExact = false;
+    if (targetRect.w > 0 && targetRect.h > 0) {
+      const parts = partitionExactRect(targetRect);
+      if (parts.length <= 2 && targetRect.w * targetRect.h <= maxTilePx) {
+        const pk = `${docId}|${page}`;
+        let list = exactSlices.get(pk);
+        if (!list) exactSlices.set(pk, (list = []));
+        const existing = list.find((s) => Math.abs(s.scale - exactScale) < 1e-4 && sliceCovers(s, targetRect, true));
+        if (existing) {
+          existing.used = ++clock;
+          enqueuedExact = true;
+        } else {
+          const sliceId = `${exactLv.toFixed(6)}|${targetRect.x}|${targetRect.y}|${targetRect.w}|${targetRect.h}`;
+          let slice = list.find((s) => s.id === sliceId);
+          if (!slice) {
+            slice = {
+              id: sliceId,
+              level: exactLv,
+              scale: exactScale,
+              x: targetRect.x,
+              y: targetRect.y,
+              w: targetRect.w,
+              h: targetRect.h,
+              subs: parts.map((p) => ({ ...p })),
+              used: ++clock,
+            };
+            list.push(slice);
+            while (list.length > MAX_EXACT_SLICES_PER_PAGE) {
+              const oldest = list.shift()!;
+              releaseSlice(oldest);
+            }
+          } else {
+            slice.used = ++clock;
+          }
+          const nGen = nextNativeGen(docId, page);
+          for (let i = 0; i < slice.subs.length; i++) {
+            const sub = slice.subs[i];
+            if (fresh(sub.tile)) continue;
+            const r: Req = {
+              docId,
+              page,
+              level: exactLv,
+              tx: i,
+              ty: 0,
+              pxX: sub.x,
+              pxY: sub.y,
+              w: sub.w,
+              h: sub.h,
+              slice: { ref: slice, subIdx: i },
+              sharp: sharpenTiles,
+              nativeGen: nGen,
+              getPage: dummyGetPage,
+              cost: baseBias + i,
+              prefetch: true,
+            };
+            reqGen.set(r, genOf(docId, page));
+            next.push(r);
+          }
+          enqueuedExact = true;
+        }
+      }
+    }
+
+    // If zoomed in past a whole-page exact slice (or exact slice didn't fit),
+    // also warm the single whole-page base tile so panning/zooming never flashes white.
+    if (!coversWhole || !enqueuedExact) {
+      const baseLv = baseLevel(ptW, ptH);
+      const ls = levelScale(baseLv);
       const pxW = Math.ceil(ptW * ls);
       const pxH = Math.ceil(ptH * ls);
       const cols = Math.ceil(pxW / TILE);
       const rows = Math.ceil(pxH / TILE);
-      if (cols * rows > 2 || pxW * pxH > maxTilePx) return;
-      const lk = levelKey(docId, page, lv);
-      const have = levels.get(lk);
-      for (let ty = 0; ty < rows; ty++) {
-        for (let tx = 0; tx < cols; tx++) {
-          if (fresh(have?.get(`${tx}|${ty}`))) continue;
-          const r: Req = {
-            docId,
-            page,
-            level: lv,
-            tx,
-            ty,
-            pxX: tx * TILE,
-            pxY: ty * TILE,
-            w: Math.min(TILE, pxW - tx * TILE),
-            h: Math.min(TILE, pxH - ty * TILE),
-            sharp: sharpenTiles,
-            nativeGen: tileGen,
-            getPage: dummyGetPage,
-            cost: bias + ty * cols + tx,
-            prefetch: true,
-          };
-          reqGen.set(r, genOf(docId, page));
-          next.push(r);
+      if (cols * rows <= 2 && pxW * pxH <= maxTilePx) {
+        const lk = levelKey(docId, page, baseLv);
+        const have = levels.get(lk);
+        for (let ty = 0; ty < rows; ty++) {
+          for (let tx = 0; tx < cols; tx++) {
+            if (fresh(have?.get(`${tx}|${ty}`))) continue;
+            const r: Req = {
+              docId,
+              page,
+              level: baseLv,
+              tx,
+              ty,
+              pxX: tx * TILE,
+              pxY: ty * TILE,
+              w: Math.min(TILE, pxW - tx * TILE),
+              h: Math.min(TILE, pxH - ty * TILE),
+              sharp: sharpenTiles,
+              nativeGen: 0,
+              getPage: dummyGetPage,
+              cost: baseBias + 20 + ty * cols + tx,
+              prefetch: true,
+            };
+            reqGen.set(r, genOf(docId, page));
+            next.push(r);
+          }
         }
       }
-    };
-
-    const baseLv = baseLevel(ptW, ptH);
-    enqueueLevel(baseLv, baseBias, 0);
-    const dispLv = levelForScale(scale * dpr);
-    if (dispLv > baseLv) {
-      enqueueLevel(dispLv, baseBias + 10, nextNativeGen(docId, page));
     }
   }
 
@@ -1127,6 +1327,12 @@ export interface CompositeOpts {
    * and a frame mid-gesture is on screen too briefly to show the difference.
    */
   fast?: boolean;
+  /** Use WebGL2 GPU compositing + shader sharpening instead of Canvas2D. */
+  gpu?: boolean;
+  /** Apply the GPU unsharp-mask shader (used when `gpu` is true). */
+  sharpen?: boolean;
+  /** Invoked if WebGL2 fails or loses its context so the caller can fall back to CPU Canvas2D. */
+  onGpuLost?: () => void;
 }
 
 /**
@@ -1158,12 +1364,6 @@ export function compositePage(canvas: HTMLCanvasElement, o: CompositeOpts): numb
     canvas.width = w;
     canvas.height = h;
   }
-  const ctx = canvas.getContext("2d")!;
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = o.fast ? "low" : "high";
-  ctx.fillStyle = "#ffffff";
-  ctx.fillRect(0, 0, w, h);
 
   // device px on this canvas per PDF point
   const k = o.scale * o.dpr;
@@ -1176,8 +1376,46 @@ export function compositePage(canvas: HTMLCanvasElement, o: CompositeOpts): numb
   // is still the right thing to draw, and drawing nothing would be a white page
   const top = Math.max(o.level, base);
 
-  /** Draw what is cached of one level. True if it put anything on the canvas. */
-  const drawLevel = (lv: number, freshOnly = false): boolean => {
+  const ops: GlDrawOp[] = [];
+  let allBakedSharp = true;
+
+  const pushOp = (t: Tile, dx: number, dy: number, dw: number, dh: number, oneToOne: boolean) => {
+    ops.push({ img: t.canvas, dx, dy, dw, dh, oneToOne });
+    if (!t.bakedSharp) allBakedSharp = false;
+  };
+
+  const flushOps = (clearWhite: boolean): boolean => {
+    if (o.gpu) {
+      const applyGpuSharpen = !!o.sharpen && !(ops.length > 0 && allBakedSharp);
+      const ok = renderPageGl(canvas, w, h, ops, clearWhite, applyGpuSharpen, !!o.fast, o.onGpuLost);
+      if (!ok) {
+        o.onGpuLost?.();
+        return false;
+      }
+      return true;
+    }
+    const ctx = canvas.getContext("2d", { alpha: false }) ?? canvas.getContext("2d");
+    if (!ctx) return false;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (clearWhite || ops.length === 0) {
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, w, h);
+    }
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      ctx.imageSmoothingEnabled = !op.oneToOne;
+      if (!op.oneToOne) ctx.imageSmoothingQuality = o.fast ? "low" : "high";
+      if (op.oneToOne) {
+        ctx.drawImage(op.img, op.dx, op.dy);
+      } else {
+        ctx.drawImage(op.img, 0, 0, op.img.width, op.img.height, op.dx, op.dy, op.dw, op.dh);
+      }
+    }
+    return true;
+  };
+
+  /** Collect what is cached of one level. True if it queued any tiles. */
+  const collectLevel = (lv: number, freshOnly = false): boolean => {
     const m = levels.get(levelKey(o.docId, o.page, lv));
     if (!m) return false;
     let drew = false;
@@ -1205,18 +1443,15 @@ export function compositePage(canvas: HTMLCanvasElement, o: CompositeOpts): numb
         t.used = ++clock;
         const dw = x1 - x0;
         const dh = y1 - y0;
-        const oneToOne = dw === t.canvas.width && dh === t.canvas.height;
-        ctx.imageSmoothingEnabled = !oneToOne;
-        if (!oneToOne) ctx.imageSmoothingQuality = o.fast ? "low" : "high";
-        ctx.drawImage(t.canvas, 0, 0, t.canvas.width, t.canvas.height, x0, y0, dw, dh);
+        pushOp(t, x0, y0, dw, dh, dw === t.canvas.width && dh === t.canvas.height);
         drew = true;
       }
     }
     return drew;
   };
 
-  /** Draw one viewport-tight exact slice onto this canvas. */
-  const drawSlice = (s: ExactSlice, freshOnly = false): boolean => {
+  /** Collect one viewport-tight exact slice onto this canvas. */
+  const collectSlice = (s: ExactSlice, freshOnly = false): boolean => {
     let drew = false;
     const isExactScale = Math.abs(s.scale - k) < 1e-4;
     const clipDevX = Math.round(o.clip.x * o.dpr);
@@ -1230,8 +1465,7 @@ export function compositePage(canvas: HTMLCanvasElement, o: CompositeOpts): numb
         if (dx + t.canvas.width <= 0 || dy + t.canvas.height <= 0 || dx >= w || dy >= h) continue;
         t.used = ++clock;
         s.used = clock;
-        ctx.imageSmoothingEnabled = false;
-        ctx.drawImage(t.canvas, dx, dy);
+        pushOp(t, dx, dy, t.canvas.width, t.canvas.height, true);
         drew = true;
       } else {
         const px = sub.x / s.scale;
@@ -1247,10 +1481,7 @@ export function compositePage(canvas: HTMLCanvasElement, o: CompositeOpts): numb
         s.used = clock;
         const dw = x1 - x0;
         const dh = y1 - y0;
-        const oneToOne = dw === t.canvas.width && dh === t.canvas.height;
-        ctx.imageSmoothingEnabled = !oneToOne;
-        if (!oneToOne) ctx.imageSmoothingQuality = o.fast ? "low" : "high";
-        ctx.drawImage(t.canvas, 0, 0, t.canvas.width, t.canvas.height, x0, y0, dw, dh);
+        pushOp(t, x0, y0, dw, dh, dw === t.canvas.width && dh === t.canvas.height);
         drew = true;
       }
     }
@@ -1274,19 +1505,20 @@ export function compositePage(canvas: HTMLCanvasElement, o: CompositeOpts): numb
       })()
     : undefined;
 
-  // Fast settled path: a fresh exact slice covers the entire canvas — 1:1 blit, zero overdraw!
+  // Fast settled path: a fresh exact slice covers the entire canvas — 1:1 blit,
+  // zero overdraw, and NO redundant white clear beforehand!
   if (o.exact !== undefined && pageSlices) {
     const fullSlice = pageSlices.find((s) => Math.abs(s.scale - k) < 1e-4 && sliceCovers(s, clipDev, true));
     if (fullSlice) {
-      drawSlice(fullSlice, true);
-      return top;
+      collectSlice(fullSlice, true);
+      return flushOps(false) ? top : -Infinity;
     }
   }
 
   // The settled case (grid exact): the exact level has all of it, and nothing under it shows.
   if (o.exact !== undefined && covers(o.docId, o.page, o.ptW, o.ptH, o.exact, area)) {
-    drawLevel(o.exact);
-    return top;
+    collectLevel(o.exact);
+    return flushOps(false) ? top : -Infinity;
   }
 
   // Gather every cached level (grid + exact slices) up to `top + 0.5`, sorted coarsest to finest.
@@ -1313,32 +1545,36 @@ export function compositePage(canvas: HTMLCanvasElement, o: CompositeOpts): numb
 
   for (let i = startIdx; i < avail.length; i++) {
     const lv = avail[i];
-    if (drawLevel(lv)) finest = Math.max(finest, lv);
+    if (collectLevel(lv)) finest = Math.max(finest, lv);
   }
   // Layer any cached exact slices from recent zooms (coarsest to finest) as crisp stand-ins.
+  // Allow slices below `base` too (e.g. a fit-page exact slice on a 1x display) so
+  // skipping the redundant base tile on fit-page still gives a full-page stand-in when zooming in.
   if (pageSlices) {
     const sorted = pageSlices
-      .filter((s) => s.level >= base && s.level <= top + 0.5 && (o.exact === undefined || Math.abs(s.scale - k) >= 1e-4))
+      .filter((s) => s.level <= top + 0.5 && (o.exact === undefined || Math.abs(s.scale - k) >= 1e-4))
       .sort((a, b) => a.level - b.level);
     for (const s of sorted) {
-      if (drawSlice(s)) finest = Math.max(finest, s.level);
+      if (collectSlice(s)) finest = Math.max(finest, s.level);
     }
   }
   // As far as the active exact level / exact slice has got (fresh tiles only so
   // erased content from stale stand-ins never hides newly landed fresh base tiles).
   if (o.exact !== undefined) {
-    drawLevel(o.exact, true);
+    collectLevel(o.exact, true);
     if (o.seen && covers(o.docId, o.page, o.ptW, o.ptH, o.exact, o.seen)) finest = Math.max(finest, top);
     if (pageSlices) {
       for (const s of pageSlices) {
         if (Math.abs(s.scale - k) < 1e-4) {
-          drawSlice(s, true);
+          collectSlice(s, true);
           if (seenDev && sliceCovers(s, seenDev, true)) finest = Math.max(finest, top);
         }
       }
     }
   }
-  return finest;
+  // Partial or fallback composition: paint opaque white backdrop first so uncovered
+  // margins never show stale pixels.
+  return flushOps(true) ? finest : -Infinity;
 }
 
 /** Recent tile render costs, for diagnosing how long the picture takes to settle. */

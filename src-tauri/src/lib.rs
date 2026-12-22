@@ -250,6 +250,8 @@ pub fn run() {
             convert::images_to_pdf,
             shell_menu::set_convert_menu,
             pdf::open_pdf_file,
+            pdf::open_pdf_fast,
+            pdf::hydrate_pdf_file,
             pdf::read_file_bytes,
             pdf::write_file_bytes,
             pdf::write_file_bytes_raw,
@@ -384,6 +386,9 @@ pub fn run() {
         .setup(|app| {
             use tauri::Manager;
             render::init(app.path().resource_dir().ok().as_deref());
+            // Pre-spawn PDFium child worker processes quietly off-thread so the
+            // first multi-tile render never pays fork + init latency.
+            render::warm_up_workers();
             // the installed-font scan, so the first font list or save does not wait on it
             fonts::warm_up();
             Ok(())

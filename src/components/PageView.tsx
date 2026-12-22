@@ -5,6 +5,7 @@ import { toolProps, useAppStore } from "../store/appStore";
 import { getLinkBoxes, type LinkBox } from "../core/pdfjs";
 import { section } from "../core/perfProbe";
 import { cancelPageRequests, compositePage, exactLevel, fitLevel, hasFinerCachedTiles, invalidatePage, levelForScale, onTilesChanged, requestTiles } from "../core/tileCache";
+import { cancelDisposeGlCanvas, resolveRenderBackend, scheduleDisposeGlCanvas, trimGlCanvas } from "../core/glCompositor";
 import { nativeFor, nativePageLinks, nativePageTextBoxes } from "../core/nativeRender";
 import { getTextBoxes, type TextItemBox } from "../core/pdfjs";
 import { searchHitRects } from "../core/textSearch";
@@ -200,13 +201,13 @@ const TILE_MARGIN = 256;
  * of CPU work per frame under WebKitGTK and was most of what made zooming
  * stutter there.
  */
-const ZOOM_SETTLE_MS = 55;
+const ZOOM_SETTLE_MS = 30;
 /**
  * Zooming *out* uncovers page the stretched canvas never held. Past this long
  * since the last composite, a frame that would show such a gap composites
  * anyway — keeping zoom-out free of blank margins without thrashing every frame.
  */
-const ZOOM_RECOMPOSITE_MS = 45;
+const ZOOM_RECOMPOSITE_MS = 30;
 
 /**
  * How long the view must be still before tiles are asked for at the level being
@@ -220,14 +221,14 @@ const ZOOM_RECOMPOSITE_MS = 45;
  * rendered. First sight of a page is exempt: with nothing cached at all there is
  * nothing to fall back to, so that one renders at once.
  */
-const RENDER_SETTLE_MS = 45;
+const RENDER_SETTLE_MS = 16;
 
 /**
  * How long a panned view must hold still before sharpening to its exact zoom
  * (see `exactLevel`). Zoom settle (`force`) already waited `ZOOM_SETTLE_MS` and
  * requests the exact level immediately without waiting for this timer again.
  */
-const EXACT_SETTLE_MS = 70;
+const EXACT_SETTLE_MS = 30;
 
 /** How far a press may wander and still be a click, in screen px. */
 const CLICK_SLOP_PX = 4;
@@ -440,14 +441,18 @@ function PageViewImpl({
   pageIndex,
   scale,
   onNavigate,
+  isActivePage = false,
+  deferPaint = false,
 }: {
   doc: OpenDoc;
   pageIndex: number;
   scale: number;
   onNavigate: (page: number) => void;
+  isActivePage?: boolean;
+  deferPaint?: boolean;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const photoCanvasRef = useRef<HTMLCanvasElement>(null);
   const markupCanvasRef = useRef<HTMLCanvasElement>(null);
   const staticSvgRef = useRef<SVGSVGElement>(null);
@@ -456,7 +461,7 @@ function PageViewImpl({
   /** Container and handle for the selectable text overlay (Select Text tool). */
   const textLayerRef = useRef<HTMLDivElement>(null);
   const textLayerHandle = useRef<TextLayerHandle | null>(null);
-  const [visible, setVisible] = useState(false);
+  const [visible, setVisible] = useState(() => isActivePage || doc.viewMode === "single");
   const [links, setLinks] = useState<LinkBox[]>([]);
   const [textBoxes, setTextBoxes] = useState<TextItemBox[] | null>(null);
   const [gesture, setGesture] = useState<Gesture | null>(null);
@@ -697,8 +702,14 @@ function PageViewImpl({
     renderCtx,
   };
 
-  // Lazy visibility
+  // Lazy visibility: the active page (and single-page view) starts `visible`
+  // immediately so it never waits 1–2 frames for an async IntersectionObserver
+  // callback before compositing cached tiles or requesting Frame 0 renders.
   useEffect(() => {
+    if (isActivePage && !visible) setVisible(true);
+  }, [isActivePage, visible]);
+  useEffect(() => {
+    if (visible) return;
     const el = containerRef.current;
     if (!el) return;
     const root = el.closest(".viewport") as Element | null;
@@ -710,7 +721,7 @@ function PageViewImpl({
     );
     obs.observe(el);
     return () => obs.disconnect();
-  }, []);
+  }, [visible]);
 
   /**
    * Rendering.
@@ -728,6 +739,20 @@ function PageViewImpl({
   /** What the canvas holds: the slice and zoom of the last composite — see ZOOM_SETTLE_MS. */
   const lastCompositeRef = useRef<{ scale: number; dpr: number; box: { x: number; y: number; w: number; h: number }; at: number; prefetchAt: number } | null>(null);
   const [refining, setRefining] = useState(false);
+  const [glFailed, setGlFailed] = useState(false);
+  useEffect(() => {
+    setGlFailed(false);
+  }, [prefs.renderBackend]);
+  const useGpu = !glFailed && resolveRenderBackend(prefs.renderBackend) === "gpu";
+
+  // Ref callback guarantees the WebGL2 renderer & context are disposed on real
+  // unmount or GPU↔CPU key swap while staying safe under React 18 StrictMode.
+  const setCanvasEl = useCallback((el: HTMLCanvasElement | null) => {
+    const prev = canvasRef.current;
+    if (el) cancelDisposeGlCanvas(el);
+    if (prev && prev !== el) scheduleDisposeGlCanvas(prev);
+    canvasRef.current = el;
+  }, []);
 
   /**
    * The live zoom, read by the paint below rather than closed over.
@@ -739,13 +764,16 @@ function PageViewImpl({
    * hand `paint` a new number. Profiling put that churn (`updateEffectImpl`,
    * `commitHookEffectListUnmount`) among the hottest things in a zoom.
    */
-  const geomRef = useRef({ scale, cssW, cssH, renderScale: prefs.renderScale });
-  geomRef.current = { scale, cssW, cssH, renderScale: prefs.renderScale };
+  const geomRef = useRef({ scale, cssW, cssH, renderScale: prefs.renderScale, sharpen: prefs.sharpen });
+  geomRef.current = { scale, cssW, cssH, renderScale: prefs.renderScale, sharpen: prefs.sharpen };
   /** Set by the paint effect, so a zoom can repaint without rebuilding it. */
   const paintRef = useRef<(() => void) | null>(null);
 
-  useEffect(() => {
-    if (!visible) return;
+  // Layout effect (not passive `useEffect`): cached / prefetched tiles composite
+  // straight onto `<canvas>` BEFORE the browser paints Frame 0 (zero white flash
+  // on page turns), and uncached pages dispatch PDFium IPC 1–2 frames sooner.
+  useLayoutEffect(() => {
+    if (!visible || deferPaint) return;
     const el = containerRef.current;
     const canvas = canvasRef.current;
     const scroller = el?.closest(".viewport") as HTMLElement | null;
@@ -772,7 +800,7 @@ function PageViewImpl({
       // half resolution and stays there. Zooming does not clear it either — the
       // layout effect that follows a zoom calls this same closure.
       const dpr = window.devicePixelRatio || 1;
-      const { scale, cssW, cssH, renderScale } = geomRef.current;
+      const { scale, cssW, cssH, renderScale, sharpen } = geomRef.current;
       const pr = el.getBoundingClientRect();
       const sr = scroller.getBoundingClientRect();
 
@@ -791,6 +819,7 @@ function PageViewImpl({
       if (right <= left || bottom <= top) {
         // off screen: drop the buffer rather than hold a screenful per page
         cancelPageRequests(doc.id, pageIndex);
+        if (useGpu) trimGlCanvas(canvas);
         if (canvas.width) {
           canvas.width = 0;
           canvas.height = 0;
@@ -1012,9 +1041,17 @@ function PageViewImpl({
         // mid-zoom (zooming out past what the stretched canvas held, or live
         // sharpen swap-in): low-quality smoothing keeps the recomposite ~1ms
         fast: midZoomRecomposite,
+        gpu: useGpu,
+        sharpen,
+        onGpuLost: () => setGlFailed(true),
       }));
+      canvas.dataset.backend = useGpu ? "webgl2" : "canvas2d";
       const nowComposite = performance.now();
-      lastCompositeRef.current = { scale, dpr, box: { ...box }, at: nowComposite, prefetchAt: last?.prefetchAt ?? 0 };
+      // Only record a stretchable bitmap when something actually painted; a blank
+      // white canvas must never trigger a mid-zoom CSS stretch + settle delay.
+      lastCompositeRef.current = Number.isFinite(finest)
+        ? { scale, dpr, box: { ...box }, at: nowComposite, prefetchAt: last?.prefetchAt ?? 0 }
+        : null;
       const pCanvas = photoCanvasRef.current;
       if (pCanvas && photoStateRef.current.showPhotoOverlay) {
         pCanvas.style.transform = "";
@@ -1139,10 +1176,10 @@ function PageViewImpl({
       clearTimeout(refillTimer);
       clearTimeout(settleTimer);
     };
-  }, [visible, doc.id, pageIndex, ptW, ptH, renderTick]);
+  }, [visible, deferPaint, doc.id, pageIndex, ptW, ptH, renderTick, useGpu]);
 
   /**
-   * Repaint for a zoom.
+   * Repaint for a zoom or GPU sharpen toggle.
    *
    * A layout effect rather than a plain one, and a direct call rather than the
    * rAF: the canvas is positioned inside the page box in CSS pixels, so it has
@@ -1151,7 +1188,7 @@ function PageViewImpl({
    */
   useLayoutEffect(() => {
     paintRef.current?.();
-  }, [scale, cssW, cssH, prefs.renderScale]);
+  }, [scale, cssW, cssH, prefs.renderScale, prefs.sharpen]);
 
   // Lazily extract embedded raster photo quads for this page when Workspace
   // Dark Mode is active and "Invert photographs & images" is off, so photos
@@ -1246,29 +1283,35 @@ function PageViewImpl({
   }, [doc.id, pageIndex, renderTick]);
 
   // Link boxes, in points (native PDFium first, pdf.js fallback).
+  // Deferred briefly so `ControlJob::PageLinks` never jumps ahead of Tile 1 or
+  // pauses the child worker pool on page open / rapid page flipping.
   useEffect(() => {
     if (!visible) return;
     const reg = docRegistry.get(doc.id);
     if (!reg) return;
     let cancelled = false;
-    void (async () => {
-      const native = await nativePageLinks(doc.id, pageIndex);
+    const timer = window.setTimeout(() => {
       if (cancelled) return;
-      if (native !== null) {
-        setLinks(native);
-        return;
-      }
-      try {
-        const pdf = await reg.getPdf();
-        const page = await pdf.getPage(pageIndex + 1);
-        const l = await getLinkBoxes(page, 1);
-        if (!cancelled) setLinks(l);
-      } catch {
-        /* ignore */
-      }
-    })();
+      void (async () => {
+        const native = await nativePageLinks(doc.id, pageIndex);
+        if (cancelled) return;
+        if (native !== null) {
+          setLinks(native);
+          return;
+        }
+        try {
+          const pdf = await reg.getPdf();
+          const page = await pdf.getPage(pageIndex + 1);
+          const l = await getLinkBoxes(page, 1);
+          if (!cancelled) setLinks(l);
+        } catch {
+          /* ignore */
+        }
+      })();
+    }, 120);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [visible, doc.id, pageIndex]);
 
@@ -4602,7 +4645,12 @@ function PageViewImpl({
         nothing renders into it, so it can never show a region it is not sitting
         over. `refining` says a finer level is still on its way.
       */}
-      <canvas ref={canvasRef} className={`page-raster ${refining ? "refining" : ""}`} style={{ position: "absolute" }} />
+      <canvas
+        key={useGpu ? "gl" : "2d"}
+        ref={setCanvasEl}
+        className={`page-raster ${refining ? "refining" : ""}`}
+        style={{ position: "absolute" }}
+      />
       {/* Un-inverted photo regions over Workspace Dark Mode when "Invert photographs & images" is off */}
       {showPhotoOverlay && (
         <canvas ref={photoCanvasRef} className="page-photo-overlay" style={{ position: "absolute", pointerEvents: "none" }} />

@@ -13,6 +13,7 @@ import {
   type Point,
   type Profile,
   type ProfileFile,
+  type RenderBackend,
   type WheelAction,
 } from "../types";
 import { isTauri, createPdf, mergePdfs, readFileBytes, runBatch, setConvertMenu, writeFileBytes, type BatchJob } from "../core/commands";
@@ -26,6 +27,7 @@ import { parsePageRange } from "../core/pageRange";
 import { askConfirm, askText, showAlert } from "../core/ask";
 import { DARK_WORKSPACE_PRESETS, DEFAULT_WORKSPACE_DARK_BG, normalizeDarkBg } from "../core/workspaceDark";
 import { batchOcrFiles, OCR_LANGUAGES } from "../core/ocr";
+import { getWebGL2Info, resolveRenderBackend } from "../core/glCompositor";
 
 // Code-split heavy rarely-opened modal dialogs so startup JS stays lean.
 const ToolbarBuilder = lazy(() => import("./ToolbarBuilder").then((m) => ({ default: m.ToolbarBuilder })));
@@ -763,6 +765,8 @@ function DocPropertiesDialog({ onClose }: { onClose: () => void }) {
 function PreferencesDialog({ onClose }: { onClose: () => void }) {
   const prefs = useAppStore((s) => s.preferences);
   const setPrefs = useAppStore((s) => s.setPreferences);
+  const glInfo = getWebGL2Info();
+  const activeBackend = resolveRenderBackend(prefs.renderBackend);
   return (
     <Modal title="Preferences" onClose={onClose} wide>
       <div className="prefs-grid">
@@ -789,6 +793,27 @@ function PreferencesDialog({ onClose }: { onClose: () => void }) {
               <option value={0.75}>Fast</option><option value={1}>Standard</option><option value={1.5}>High</option><option value={2}>Ultra</option>
             </select>
           </label>
+          <label
+            className="prop-row"
+            title="GPU (WebGL2) composites tiles and runs page sharpening on the graphics card for faster display. Switch to CPU (Canvas2D) for troubleshooting or older graphics drivers."
+          >
+            <span className="prop-label">Rendering engine</span>
+            <select
+              value={prefs.renderBackend ?? "auto"}
+              onChange={(e) => setPrefs({ renderBackend: e.target.value as RenderBackend })}
+            >
+              <option value="auto">Auto (GPU when available)</option>
+              <option value="gpu" disabled={!glInfo.supported}>
+                GPU (WebGL2){!glInfo.supported ? " — unavailable" : ""}
+              </option>
+              <option value="cpu">CPU (Canvas2D)</option>
+            </select>
+          </label>
+          <div className="prop-static">
+            Active: {activeBackend === "gpu"
+              ? `GPU (WebGL2${glInfo.renderer ? ` — ${glInfo.renderer}` : ""})`
+              : `CPU (Canvas2D${!glInfo.supported && glInfo.reason ? ` — ${glInfo.reason}` : ""})`}
+          </div>
           <label className="prop-row" title="Crisper small text and fine lines on screen. Also sharpens photos and shading; printing and saving are never affected.">
             <span className="prop-label">Sharpen page</span>
             <input type="checkbox" checked={prefs.sharpen} onChange={(e) => setPrefs({ sharpen: e.target.checked })} />

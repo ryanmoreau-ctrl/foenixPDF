@@ -12,7 +12,7 @@ import {
   applyRedactions,
   type RedactionBoxSpec,
 } from "./commands";
-import { buildSavePayload, docRegistry, docSource, useDocStore } from "../store/docStore";
+import { awaitHydration, buildSavePayload, docRegistry, docSource, useDocStore } from "../store/docStore";
 import { useAppStore } from "../store/appStore";
 import { buildXlsxRequest, download } from "./exportMarkups";
 import { renderPage } from "./pdfjs";
@@ -116,7 +116,10 @@ export async function openBytes(name: string, bytes: ArrayBuffer): Promise<void>
 /** Save the active document (markups embedded as annotations). */
 export async function saveActiveDocument(saveAs = false, flatten = false, recoverable = true): Promise<void> {
   const store = useDocStore.getState();
-  const doc = store.active();
+  const initialDoc = store.active();
+  if (!initialDoc) return;
+  await awaitHydration(initialDoc.id);
+  const doc = useDocStore.getState().docs.find((d) => d.id === initialDoc.id);
   if (!doc) return;
   const reg = docRegistry.get(doc.id);
   if (!reg) return;

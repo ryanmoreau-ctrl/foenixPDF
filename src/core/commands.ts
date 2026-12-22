@@ -131,6 +131,25 @@ export interface OpenPdfFileResult {
   stripped: boolean;
 }
 
+export interface OpenPdfFastResult {
+  locked: boolean;
+  byteLength: number;
+  docInfo: OpenPdfFileResult["docInfo"];
+}
+
+export interface HydratePdfResult {
+  payload: SavePayload | null;
+  importedMarkups: Markup[];
+  importedAnnotNms: string[];
+  importedScales: Calibration[];
+  formFields: PdfFormField[];
+  pageRotations: number[] | null;
+  ocgs: { id: string; name: string; visible: boolean }[];
+  outline: { title: string; page: number; children: { title: string; page: number; children: unknown[] }[] }[] | null;
+  stripped: boolean;
+  strippedPages: number[];
+}
+
 /**
  * Single-pass disk-direct PDF open: reads, inspects, strips adopted annotations,
  * loads directly into Rust PDFium + DocCache, and returns compact metadata with
@@ -138,6 +157,33 @@ export interface OpenPdfFileResult {
  */
 export async function openPdfFile(key: string, engineKey: string, path: string): Promise<OpenPdfFileResult> {
   return invoke<OpenPdfFileResult>("open_pdf_file", { key, engineKey, path });
+}
+
+export interface OpenPrefetchHint {
+  availW: number;
+  availH: number;
+  dpr: number;
+  sharpen: boolean;
+}
+
+/**
+ * Instant PDFium-first open: opens lazily from disk via `FPDF_LoadCustomDocument`
+ * (0 full-file read, 0 `lopdf` parse), optionally starts rasterising Page 0
+ * speculatively while React mounts, and returns metadata in milliseconds.
+ * Pair with {@link hydratePdfFile} in the background.
+ */
+export async function openPdfFast(key: string, path: string, prefetch?: OpenPrefetchHint): Promise<OpenPdfFastResult> {
+  return invoke<OpenPdfFastResult>("open_pdf_fast", { key, path, prefetch: prefetch ?? null });
+}
+
+/**
+ * Background hydration paired with {@link openPdfFast}: parses once with `lopdf`
+ * from PDFium's RAM buffer (zero second disk read), populates `DocCache`,
+ * extracts XMP/external markups/forms/OCGs/rotations, and swaps PDFium's view
+ * copy in-place if annotations were stripped.
+ */
+export async function hydratePdfFile(key: string, engineKey: string): Promise<HydratePdfResult> {
+  return invoke<HydratePdfResult>("hydrate_pdf_file", { key, engineKey });
 }
 
 /** Snapshot an open PDFium document into the Rust `Arc<Vec<u8>>` vault (0 ms, 0 bytes copied). */

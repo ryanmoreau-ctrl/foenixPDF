@@ -4554,6 +4554,65 @@ mod tests {
     }
 
     #[test]
+    fn fast_open_and_background_hydration_roundtrip_and_strip_cleanly() {
+        use crate::pdf::{hydrate_pdf_file_inner, open_pdf_fast_inner};
+
+        crate::render::init(None);
+        let dir = std::env::temp_dir().join(format!("foenix_fast_open_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("fast_sample.pdf");
+        let payload = sample_payload();
+        apply_payload_and_save(
+            Document::load_mem(&make_pdf(3)).unwrap(),
+            pdf_path.to_str().unwrap(),
+            &payload,
+            false,
+        )
+        .unwrap();
+
+        let key = format!("open_fast_{}", std::process::id());
+        // Phase 1: instant lazy PDFium-only open (0 full-file read, 0 lopdf parse)
+        // with speculative Page 0 pre-render at 792x792 fit scale (`z = 1.0`, `dpr = 1.0`).
+        let hint = crate::render::OpenPrefetchHint {
+            avail_w: 612.0,
+            avail_h: 792.0,
+            dpr: 1.0,
+            sharpen: true,
+        };
+        let fast = open_pdf_fast_inner(&key, pdf_path.to_str().unwrap(), Some(hint)).expect("open_pdf_fast_inner");
+        assert!(!fast.locked);
+        let info = fast.doc_info.expect("fast doc_info");
+        assert_eq!(info.num_pages, 3);
+        assert_eq!(info.page_sizes.len(), 3);
+        assert_eq!(info.page_rotations.len(), 3);
+
+        // Both a full tile and parallel strip sub-tiles hit the speculative Page 0 slot!
+        let strip_top = crate::render::tile_blocking(key.clone(), 0, 1.0, 0.0, 0.0, 612, 396, true)
+            .expect("page 0 top strip from speculative render");
+        assert_eq!(strip_top.len(), 612 * 396 * 4);
+        let strip_bot = crate::render::tile_blocking(key.clone(), 0, 1.0, 0.0, 396.0, 612, 396, true)
+            .expect("page 0 bottom strip from speculative render");
+        assert_eq!(strip_bot.len(), 612 * 396 * 4);
+
+        // Phase 2: background hydration reads once, parses once, strips adopted annots in-place
+        let (hyd, parsed) = hydrate_pdf_file_inner(&key).expect("hydrate_pdf_file_inner");
+        assert!(parsed.is_some(), "hydration must populate DocCache document");
+        assert!(hyd.stripped, "saved Foenix annotations must be stripped in-place");
+        assert!(!hyd.stripped_pages.is_empty(), "stripped_pages must report affected pages");
+        assert!(hyd.outline.is_some(), "swap_bytes must return cleaned PDF outline");
+        let p = hyd.payload.expect("hydrated XMP payload");
+        assert_eq!(p.markups.len(), payload.markups.len());
+
+        // Page 0 continues rendering cleanly after in-place byte swap
+        let tile1 = crate::render::tile_blocking(key.clone(), 0, 1.0, 0.0, 0.0, 200, 200, true)
+            .expect("page 0 tile after hydration swap");
+        assert_eq!(tile1.len(), 200 * 200 * 4);
+
+        crate::render::close_blocking(key);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn compressed_xmp_and_fxblobs_dedup_roundtrip_and_incremental_reuse() {
         use crate::pdf::{build_incremental_save_tail, load_pdf_mem, read_xmp};
         use base64::Engine;

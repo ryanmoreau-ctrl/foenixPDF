@@ -1004,6 +1004,14 @@ export interface ToolSet {
 
 export type WheelAction = "zoom" | "scroll";
 
+/**
+ * Page compositing & sharpening engine:
+ * - `"auto"`: GPU (WebGL2) when supported by hardware, otherwise CPU (Canvas2D).
+ * - `"gpu"`: WebGL2 GPU tile compositing + GLSL unsharp-mask shader (falls back to CPU if unsupported).
+ * - `"cpu"`: Canvas2D compositing + Rust multi-threaded CPU sharpening.
+ */
+export type RenderBackend = "auto" | "gpu" | "cpu";
+
 export interface Preferences {
   author: string;
   theme: "light" | "dark" | "contrast";
@@ -1011,6 +1019,8 @@ export interface Preferences {
   defaultZoom: number;
   viewMode: ViewMode;
   renderScale: number; // quality multiplier
+  /** Hardware acceleration mode for page compositing and sharpening. */
+  renderBackend: RenderBackend;
   /**
    * Sharpen the page on screen (an unsharp mask on PDFium's tiles, see
    * `render.rs` `sharpened`): small text reads better on a low-density screen.
@@ -1092,6 +1102,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   defaultZoom: 1.0,
   viewMode: "single",
   renderScale: 1.0,
+  renderBackend: "auto",
   sharpen: true,
   convertMenu: true,
   wheelAction: "zoom",

@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { docRegistry, useDocStore } from "../../store/docStore";
 import { getOptionalContentGroups, setOcgVisibility, type OcgGroup } from "../../core/pdfjs";
-import { nativeDocInfo, nativeSetOcgVisibility, useJsRenderer } from "../../core/nativeRender";
+import { nativeDocInfo, nativeSetOcgVisibility, onDocInfoUpdated, useJsRenderer } from "../../core/nativeRender";
 import { useRenderBus } from "../../store/renderBus";
 import { Section } from "./Section";
 import { askConfirm, askText } from "../../core/ask";
@@ -22,7 +22,7 @@ export function LayersPanel() {
     setOcgs([]);
     if (!doc) return;
     let cancelled = false;
-    void (async () => {
+    const load = async () => {
       const info = await nativeDocInfo(doc.id);
       if (cancelled) return;
       if (info !== null) {
@@ -35,9 +35,14 @@ export function LayersPanel() {
         const list = await getOptionalContentGroups(pdf);
         if (!cancelled) setOcgs(list);
       }
-    })();
+    };
+    void load();
+    const off = onDocInfoUpdated((updatedId) => {
+      if (updatedId === doc.id && !cancelled) void load();
+    });
     return () => {
       cancelled = true;
+      off();
     };
   }, [doc?.id]);
 

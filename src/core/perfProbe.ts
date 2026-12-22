@@ -10,6 +10,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { isTauri } from "./commands";
+import { readCanvasPixels } from "./glCompositor";
 
 // also in a production bundle built with VITE_PERF=1, to measure without dev-mode React
 const ENABLED = import.meta.env.DEV || import.meta.env.VITE_PERF === "1";
@@ -63,10 +64,12 @@ function flush() {
   sections.clear();
   const layers = [...document.querySelectorAll<SVGSVGElement>(".markup-layer")];
   const svg = layers.map((l) => `${l.width.baseVal.value.toFixed(0)}x${l.height.baseVal.value.toFixed(0)}/${l.querySelectorAll("[data-mid]").length}m`).join(",");
-  const zoom = (document.querySelector(".page-view canvas") as HTMLCanvasElement | null)?.dataset.level ?? "?";
+  const pageCanvas = document.querySelector(".page-view canvas") as HTMLCanvasElement | null;
+  const zoom = pageCanvas?.dataset.level ?? "?";
+  const backend = pageCanvas?.dataset.backend ?? "?";
   const line =
     `frames=${g.length} fps=${fps.toFixed(0)} gap p50=${pct(0.5).toFixed(1)} p90=${pct(0.9).toFixed(1)} max=${pct(1).toFixed(1)}ms | dpr=${window.devicePixelRatio} ` +
-    `win=${window.innerWidth}x${window.innerHeight} level=${zoom} svg=${svg}\n    ` +
+    `win=${window.innerWidth}x${window.innerHeight} level=${zoom} backend=${backend} svg=${svg}\n    ` +
     parts.join("\n    ");
   if (isTauri) void invoke("perf_log", { line }).catch(() => void 0);
   else console.log(line);
@@ -375,7 +378,8 @@ async function flattenTest(): Promise<string[]> {
     const k = cv.width / ow;
     const px = Math.round((probe.x - ox) * k), py = Math.round((probe.y - oy) * k);
     if (px < 0 || py < 0 || px >= cv.width || py >= cv.height) return `probe outside canvas (${px},${py})`;
-    const d = cv.getContext("2d")!.getImageData(px, py, 1, 1).data;
+    const d = readCanvasPixels(cv, px, py, 1, 1);
+    if (!d) return "unreadable canvas";
     return `rgb(${d[0]},${d[1]},${d[2]}) ${isRed(d) ? "RED" : "not red"}`;
   };
   {
@@ -435,7 +439,8 @@ async function openTest(): Promise<string[]> {
   const second = first.path!.replace(/[^/]*$/, "sample-floorplan.pdf");
   const ink = (c: HTMLCanvasElement) => {
     if (!c.width || !c.height) return 0;
-    const d = c.getContext("2d")!.getImageData(0, 0, c.width, c.height).data;
+    const d = readCanvasPixels(c, 0, 0, c.width, c.height);
+    if (!d) return 0;
     let n = 0;
     for (let i = 0; i < d.length; i += 4 * 97) if (d[i] < 240 || d[i + 1] < 240 || d[i + 2] < 240) n++;
     return n;

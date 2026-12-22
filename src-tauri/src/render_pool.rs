@@ -13,10 +13,14 @@
 //! binary or restricted sandbox), the pool degrades cleanly to the primary
 //! in-process thread.
 
-use pdfium_render::prelude::{Pdfium, PdfiumLibraryBindings, FPDF_DOCUMENT, FPDF_PAGE, FS_MATRIX, FS_RECTF};
+use memmap2::MmapMut;
+use pdfium_render::prelude::{
+    Pdfium, PdfiumLibraryBindings, FPDF_DOCUMENT, FPDF_FILEACCESS, FPDF_PAGE, FS_MATRIX, FS_RECTF,
+};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::fs::OpenOptions;
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,11 +32,20 @@ const CMD_RENDER_TILE: u8 = 2;
 const CMD_CLOSE_DOC: u8 = 3;
 const CMD_QUIT: u8 = 4;
 const CMD_SYNC_DOC_PATH: u8 = 5;
+const CMD_ATTACH_SHM: u8 = 6;
+const CMD_RENDER_TILE_EX: u8 = 7;
+
+const REPLY_OK: u8 = 0;
+const REPLY_ERR: u8 = 1;
+const REPLY_SHM_OK: u8 = 2;
+
+/// Reusable per-worker shared-memory tile slot (18 MB covers up to ~2120×2120 RGBA).
+const SHM_SLOT_BYTES: usize = 18 * 1024 * 1024;
 
 const FPDF_ANNOT: i32 = 0x01;
 const FPDF_REVERSE_BYTE_ORDER: i32 = 0x10;
 const FPDF_BITMAP_BGRA: i32 = 4;
-const PAGES_PER_DOC: usize = 4;
+const PAGES_PER_DOC: usize = 8;
 const MAX_TILE_PX: u32 = 8192;
 
 /// Minimum display-PDF size (1 MB) above which workers share a read-only temp
@@ -77,13 +90,15 @@ fn write_shared_temp_file(bytes: &[u8]) -> Option<Arc<SharedTempFile>> {
     Some(Arc::new(SharedTempFile { path: final_path }))
 }
 
-/// Latest immutable display PDF bytes published by the primary PDFium thread
-/// for each open document so workers inherit both OCG edits and the 48×
-/// BIM/CAD display optimisation + mipmap proxy.
+/// Latest immutable display PDF published by the primary PDFium thread for each
+/// open document. Can back off a direct on-disk path (zero temp-file copy during
+/// lazy open) OR immutable RAM bytes (after hydration / display optimisation /
+/// OCG edits).
 #[derive(Clone)]
 pub struct SharedDoc {
     pub doc_gen: u64,
-    pub full_bytes: Arc<Vec<u8>>,
+    pub full_bytes: Option<Arc<Vec<u8>>>,
+    pub disk_path: Option<PathBuf>,
     pub mipmap_bytes: Option<Arc<Vec<u8>>>,
     full_file: Arc<OnceLock<Option<Arc<SharedTempFile>>>>,
     mipmap_file: Arc<OnceLock<Option<Arc<SharedTempFile>>>>,
@@ -93,8 +108,21 @@ impl SharedDoc {
     pub fn new(doc_gen: u64, full_bytes: Arc<Vec<u8>>, mipmap_bytes: Option<Arc<Vec<u8>>>) -> Self {
         Self {
             doc_gen,
-            full_bytes,
+            full_bytes: Some(full_bytes),
+            disk_path: None,
             mipmap_bytes,
+            full_file: Arc::new(OnceLock::new()),
+            mipmap_file: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Publish a lazily disk-opened document to child workers with ZERO file copy.
+    pub fn from_disk_path(doc_gen: u64, path: PathBuf) -> Self {
+        Self {
+            doc_gen,
+            full_bytes: None,
+            disk_path: Some(path),
+            mipmap_bytes: None,
             full_file: Arc::new(OnceLock::new()),
             mipmap_file: Arc::new(OnceLock::new()),
         }
@@ -107,13 +135,75 @@ impl SharedDoc {
         let (cell, bytes) = if variant == 1 {
             (&self.mipmap_file, self.mipmap_bytes.as_ref()?)
         } else {
-            (&self.full_file, &self.full_bytes)
+            (&self.full_file, self.full_bytes.as_ref()?)
         };
         if bytes.len() < SHARED_FILE_MIN_BYTES {
             return None;
         }
         cell.get_or_init(|| write_shared_temp_file(bytes)).clone()
     }
+}
+
+/// Cross-platform lazy `FPDF_FILEACCESS` reader backed by `std::fs::File`.
+/// Reads ONLY the exact byte ranges PDFium requests (trailer, xref, requested
+/// pages) and works with arbitrary Unicode paths on macOS, Windows, and Linux.
+pub(crate) struct LazyFileAccess {
+    file: std::fs::File,
+}
+
+unsafe extern "C" fn lazy_file_get_block(
+    param: *mut c_void,
+    position: std::os::raw::c_ulong,
+    p_buf: *mut std::os::raw::c_uchar,
+    size: std::os::raw::c_ulong,
+) -> std::os::raw::c_int {
+    if param.is_null() || p_buf.is_null() || size == 0 {
+        return 0;
+    }
+    let acc = &mut *(param as *mut LazyFileAccess);
+    if acc.file.seek(SeekFrom::Start(position as u64)).is_err() {
+        return 0;
+    }
+    let slice = std::slice::from_raw_parts_mut(p_buf, size as usize);
+    if acc.file.read_exact(slice).is_err() {
+        return 0;
+    }
+    1
+}
+
+/// Keep `LazyFileAccess` and `FPDF_FILEACCESS` alive strictly until AFTER
+/// `FPDF_CloseDocument` runs.
+pub(crate) struct LazyFileBacking {
+    _access: Box<LazyFileAccess>,
+    _raw: Box<FPDF_FILEACCESS>,
+}
+
+/// Open a PDF lazily from `path` using `FPDF_LoadCustomDocument`. Returns
+/// `(handle, backing, byte_len)` or `(fpdf_last_error, message)`.
+pub(crate) fn open_lazy_file_doc(
+    lib: &dyn PdfiumLibraryBindings,
+    path: &Path,
+) -> Result<(FPDF_DOCUMENT, LazyFileBacking, usize), (u64, String)> {
+    let file = std::fs::File::open(path).map_err(|e| (0u64, format!("open {}: {e}", path.display())))?;
+    let len_u64 = file
+        .metadata()
+        .map_err(|e| (0u64, format!("stat {}: {e}", path.display())))?
+        .len();
+    let file_len = std::os::raw::c_ulong::try_from(len_u64)
+        .map_err(|_| (0u64, format!("file too large for PDFium ({len_u64} bytes)")))?;
+    let mut access = Box::new(LazyFileAccess { file });
+    let param = (&mut *access as *mut LazyFileAccess) as *mut c_void;
+    let mut raw = Box::new(FPDF_FILEACCESS {
+        m_FileLen: file_len,
+        m_GetBlock: Some(lazy_file_get_block),
+        m_Param: param,
+    });
+    let handle = unsafe { lib.FPDF_LoadCustomDocument(&mut *raw as *mut FPDF_FILEACCESS, None) };
+    if handle.is_null() {
+        let code = unsafe { lib.FPDF_GetLastError() } as u64;
+        return Err((code, format!("PDFium could not open {} (error {code})", path.display())));
+    }
+    Ok((handle, LazyFileBacking { _access: access, _raw: raw }, len_u64 as usize))
 }
 
 // ------------------------------------------------------------------ Child process entrypoint
@@ -141,9 +231,15 @@ pub fn cli(args: &[String]) -> Option<i32> {
     Some(0)
 }
 
+#[allow(dead_code)]
+enum WorkerBacking {
+    Mem(Vec<u8>),
+    File(LazyFileBacking),
+}
+
 struct WorkerHandle {
     handle: FPDF_DOCUMENT,
-    _bytes: Vec<u8>,
+    _backing: WorkerBacking,
     pages: Vec<(i32, FPDF_PAGE)>,
 }
 
@@ -156,20 +252,16 @@ impl WorkerHandle {
         }
         Ok(Self {
             handle,
-            _bytes: bytes,
+            _backing: WorkerBacking::Mem(bytes),
             pages: Vec::new(),
         })
     }
 
     fn open_path(lib: &dyn PdfiumLibraryBindings, path: &str) -> Result<Self, String> {
-        let handle = unsafe { lib.FPDF_LoadDocument(path, None) };
-        if handle.is_null() {
-            let code = unsafe { lib.FPDF_GetLastError() };
-            return Err(format!("worker PDFium path open failed ({code})"));
-        }
+        let (handle, backing, _) = open_lazy_file_doc(lib, Path::new(path)).map_err(|(_, m)| m)?;
         Ok(Self {
             handle,
-            _bytes: Vec::new(),
+            _backing: WorkerBacking::File(backing),
             pages: Vec::new(),
         })
     }
@@ -199,6 +291,8 @@ impl WorkerHandle {
             }
             lib.FPDF_CloseDocument(self.handle);
         }
+        // Backing drops strictly AFTER `FPDF_CloseDocument`.
+        drop(self._backing);
     }
 }
 
@@ -229,9 +323,15 @@ fn read_vec<R: Read>(r: &mut R, len: usize) -> std::io::Result<Vec<u8>> {
 }
 
 fn write_reply<W: Write>(w: &mut W, ok: bool, payload: &[u8]) -> std::io::Result<()> {
-    w.write_all(&[if ok { 0u8 } else { 1u8 }])?;
+    w.write_all(&[if ok { REPLY_OK } else { REPLY_ERR }])?;
     w.write_all(&(payload.len() as u32).to_le_bytes())?;
     w.write_all(payload)?;
+    w.flush()
+}
+
+fn write_shm_reply<W: Write>(w: &mut W, len: usize) -> std::io::Result<()> {
+    w.write_all(&[REPLY_SHM_OK])?;
+    w.write_all(&(len as u32).to_le_bytes())?;
     w.flush()
 }
 
@@ -247,6 +347,10 @@ pub fn worker_loop<R: Read, W: Write>(
 
     // Keyed by `(doc_key, variant)` where `variant`: 0 = full, 1 = mipmap.
     let mut docs: HashMap<(String, u8), WorkerHandle> = HashMap::new();
+    // Reusable scratch buffer so workers never repeatedly mmap/munmap 16 MB buffers.
+    let mut scratch: Vec<u8> = Vec::new();
+    // Optional shared-memory tile slot mapped from the parent process.
+    let mut shm: Option<MmapMut> = None;
 
     loop {
         let tag = match read_u8(r) {
@@ -293,7 +397,24 @@ pub fn worker_loop<R: Read, W: Write>(
                     }
                 }
             }
-            CMD_RENDER_TILE => {
+            CMD_ATTACH_SHM => {
+                let plen = read_u32(r)? as usize;
+                let path = String::from_utf8_lossy(&read_vec(r, plen)?).into_owned();
+                let expected = read_u32(r)? as usize;
+                match OpenOptions::new().read(true).write(true).open(&path).and_then(|f| unsafe { MmapMut::map_mut(&f) }) {
+                    Ok(m) if m.len() >= expected => {
+                        shm = Some(m);
+                        write_reply(w, true, &[])?;
+                    }
+                    Ok(_) => {
+                        write_reply(w, false, b"shm mapping too small")?;
+                    }
+                    Err(e) => {
+                        write_reply(w, false, format!("shm open failed: {e}").as_bytes())?;
+                    }
+                }
+            }
+            CMD_RENDER_TILE | CMD_RENDER_TILE_EX => {
                 let klen = read_u32(r)? as usize;
                 let key = String::from_utf8_lossy(&read_vec(r, klen)?).into_owned();
                 let variant = read_u8(r)?;
@@ -303,37 +424,95 @@ pub fn worker_loop<R: Read, W: Write>(
                 let y = read_f32(r)?;
                 let tw = read_u32(r)?;
                 let th = read_u32(r)?;
+                let sharpen = if tag == CMD_RENDER_TILE_EX { read_u8(r)? != 0 } else { false };
                 if tw == 0 || th == 0 || tw > MAX_TILE_PX || th > MAX_TILE_PX || !scale.is_finite() || scale <= 0.0 {
                     write_reply(w, false, b"invalid tile dimensions")?;
                     continue;
                 }
-                let res = match docs.get_mut(&(key, variant)) {
+                let out_len = tw as usize * th as usize * 4;
+                let use_shm = tag == CMD_RENDER_TILE_EX && shm.as_ref().is_some_and(|m| m.len() >= out_len);
+                let (rw, rh, rx, ry) = if sharpen {
+                    (tw + 2, th + 2, x - 1.0, y - 1.0)
+                } else {
+                    (tw, th, x, y)
+                };
+                let render_res = match docs.get_mut(&(key, variant)) {
                     Some(h) => match h.page(lib, page) {
                         Ok(p) => {
-                            let stride = tw as usize * 4;
-                            let mut buf = vec![255u8; stride * th as usize];
-                            unsafe {
-                                let bmp = lib.FPDFBitmap_CreateEx(
-                                    tw as i32,
-                                    th as i32,
-                                    FPDF_BITMAP_BGRA,
-                                    buf.as_mut_ptr() as *mut c_void,
-                                    stride as i32,
-                                );
-                                if bmp.is_null() {
-                                    Err("worker bitmap alloc failed".into())
-                                } else {
-                                    let m = FS_MATRIX { a: scale, b: 0.0, c: 0.0, d: scale, e: -x, f: -y };
-                                    let clip = FS_RECTF { left: 0.0, top: 0.0, right: tw as f32, bottom: th as f32 };
-                                    lib.FPDF_RenderPageBitmapWithMatrix(
-                                        bmp,
-                                        p,
-                                        &m,
-                                        &clip,
-                                        FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER,
+                            let stride = rw as usize * 4;
+                            let need = stride * rh as usize;
+                            // Zero-copy fast path: unsharpened render straight into shared memory!
+                            if use_shm && !sharpen {
+                                let dst = &mut shm.as_mut().unwrap()[..out_len];
+                                dst.fill(255);
+                                unsafe {
+                                    let bmp = lib.FPDFBitmap_CreateEx(
+                                        rw as i32,
+                                        rh as i32,
+                                        FPDF_BITMAP_BGRA,
+                                        dst.as_mut_ptr() as *mut c_void,
+                                        stride as i32,
                                     );
-                                    lib.FPDFBitmap_Destroy(bmp);
-                                    Ok(buf)
+                                    if bmp.is_null() {
+                                        Err("worker bitmap alloc failed".into())
+                                    } else {
+                                        let m = FS_MATRIX { a: scale, b: 0.0, c: 0.0, d: scale, e: -rx, f: -ry };
+                                        let clip = FS_RECTF { left: 0.0, top: 0.0, right: rw as f32, bottom: rh as f32 };
+                                        lib.FPDF_RenderPageBitmapWithMatrix(
+                                            bmp,
+                                            p,
+                                            &m,
+                                            &clip,
+                                            FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER,
+                                        );
+                                        lib.FPDFBitmap_Destroy(bmp);
+                                        Ok(None)
+                                    }
+                                }
+                            } else {
+                                scratch.clear();
+                                scratch.resize(need, 255);
+                                let ok = unsafe {
+                                    let bmp = lib.FPDFBitmap_CreateEx(
+                                        rw as i32,
+                                        rh as i32,
+                                        FPDF_BITMAP_BGRA,
+                                        scratch.as_mut_ptr() as *mut c_void,
+                                        stride as i32,
+                                    );
+                                    if bmp.is_null() {
+                                        Err("worker bitmap alloc failed".into())
+                                    } else {
+                                        let m = FS_MATRIX { a: scale, b: 0.0, c: 0.0, d: scale, e: -rx, f: -ry };
+                                        let clip = FS_RECTF { left: 0.0, top: 0.0, right: rw as f32, bottom: rh as f32 };
+                                        lib.FPDF_RenderPageBitmapWithMatrix(
+                                            bmp,
+                                            p,
+                                            &m,
+                                            &clip,
+                                            FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER,
+                                        );
+                                        lib.FPDFBitmap_Destroy(bmp);
+                                        Ok(())
+                                    }
+                                };
+                                match ok {
+                                    Ok(()) => {
+                                        if sharpen {
+                                            if use_shm {
+                                                let dst = &mut shm.as_mut().unwrap()[..out_len];
+                                                crate::render::sharpened_into(&scratch, rw as usize, rh as usize, dst);
+                                                Ok(None)
+                                            } else {
+                                                let mut out = vec![0u8; out_len];
+                                                crate::render::sharpened_into(&scratch, rw as usize, rh as usize, &mut out);
+                                                Ok(Some(out))
+                                            }
+                                        } else {
+                                            Ok(Some(scratch[..out_len].to_vec()))
+                                        }
+                                    }
+                                    Err(e) => Err(e),
                                 }
                             }
                         }
@@ -341,8 +520,9 @@ pub fn worker_loop<R: Read, W: Write>(
                     },
                     None => Err("worker document not synced".into()),
                 };
-                match res {
-                    Ok(px) => write_reply(w, true, &px)?,
+                match render_res {
+                    Ok(None) => write_shm_reply(w, out_len)?,
+                    Ok(Some(px)) => write_reply(w, true, &px)?,
                     Err(e) => write_reply(w, false, e.as_bytes())?,
                 }
             }
@@ -381,6 +561,8 @@ pub struct WorkerClient {
     stdout: BufReader<ChildStdout>,
     /// Tracks which `doc_gen` has been synced for each `(doc_key, variant)`.
     synced: HashMap<(String, u8), u64>,
+    /// Optional shared-memory tile slot (replaces piping up to 16 MB through stdout).
+    shm: Option<(MmapMut, PathBuf)>,
 }
 
 impl WorkerClient {
@@ -420,19 +602,63 @@ impl WorkerClient {
             let _ = child.wait();
             return Err("worker handshake failed".into());
         }
-        Ok(Self {
+        let mut client = Self {
             child,
             stdin: BufWriter::new(stdin),
             stdout,
             synced: HashMap::new(),
-        })
+            shm: None,
+        };
+        client.try_attach_shm();
+        Ok(client)
+    }
+
+    fn try_attach_shm(&mut self) {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("foenix_shm_{pid}_{seq}.bin"));
+        let Ok(file) = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path) else {
+            return;
+        };
+        if file.set_len(SHM_SLOT_BYTES as u64).is_err() {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        let Ok(map) = (unsafe { MmapMut::map_mut(&file) }) else {
+            let _ = std::fs::remove_file(&path);
+            return;
+        };
+        let Some(pstr) = path.to_str() else {
+            let _ = std::fs::remove_file(&path);
+            return;
+        };
+        let pb = pstr.as_bytes();
+        let send_ok = self.stdin.write_all(&[CMD_ATTACH_SHM]).is_ok()
+            && self.stdin.write_all(&(pb.len() as u32).to_le_bytes()).is_ok()
+            && self.stdin.write_all(pb).is_ok()
+            && self.stdin.write_all(&(SHM_SLOT_BYTES as u32).to_le_bytes()).is_ok()
+            && self.stdin.flush().is_ok();
+        if !send_ok || self.read_response().is_err() {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        self.shm = Some((map, path));
     }
 
     fn read_response(&mut self) -> Result<Vec<u8>, String> {
         let status = read_u8(&mut self.stdout).map_err(|e| format!("worker read status: {e}"))?;
         let len = read_u32(&mut self.stdout).map_err(|e| format!("worker read len: {e}"))? as usize;
+        if status == REPLY_SHM_OK {
+            let Some((ref map, _)) = self.shm else {
+                return Err("worker replied via shm without shm attached".into());
+            };
+            if len > map.len() {
+                return Err(format!("worker shm len {len} exceeds mapping {}", map.len()));
+            }
+            return Ok(map[..len].to_vec());
+        }
         let body = read_vec(&mut self.stdout, len).map_err(|e| format!("worker read body: {e}"))?;
-        if status == 0 {
+        if status == REPLY_OK {
             Ok(body)
         } else {
             Err(String::from_utf8_lossy(&body).into_owned())
@@ -474,11 +700,21 @@ impl WorkerClient {
         Ok(())
     }
 
-    /// Sync `snap` into this worker, preferring OS page-cache shared temp files
-    /// (`CMD_SYNC_DOC_PATH`) for PDFs >= 1 MB and falling back cleanly to stdin pipe.
+    /// Sync `snap` into this worker, preferring direct on-disk paths (zero copy)
+    /// or OS page-cache shared temp files (`CMD_SYNC_DOC_PATH`) for PDFs >= 1 MB,
+    /// falling back cleanly to stdin pipe.
     pub fn ensure_synced_doc(&mut self, key: &str, variant: u8, snap: &SharedDoc) -> Result<(), String> {
         if self.synced.get(&(key.to_string(), variant)) == Some(&snap.doc_gen) {
             return Ok(());
+        }
+        if variant == 0 {
+            if let Some(ref dp) = snap.disk_path {
+                if let Some(p) = dp.to_str() {
+                    if self.ensure_synced_path(key, variant, snap.doc_gen, p).is_ok() {
+                        return Ok(());
+                    }
+                }
+            }
         }
         if let Some(tf) = snap.shared_file(variant) {
             if let Some(p) = tf.path_str() {
@@ -488,9 +724,14 @@ impl WorkerClient {
             }
         }
         let bytes: &[u8] = if variant == 1 {
-            snap.mipmap_bytes.as_deref().unwrap_or(&snap.full_bytes)
+            snap.mipmap_bytes
+                .as_deref()
+                .or(snap.full_bytes.as_deref())
+                .ok_or_else(|| "worker doc bytes unavailable".to_string())?
         } else {
-            &snap.full_bytes
+            snap.full_bytes
+                .as_deref()
+                .ok_or_else(|| "worker doc bytes unavailable".to_string())?
         };
         self.ensure_synced(key, variant, snap.doc_gen, bytes)
     }
@@ -506,9 +747,10 @@ impl WorkerClient {
         y: f32,
         w: u32,
         h: u32,
+        sharpen: bool,
     ) -> Result<Vec<u8>, String> {
         let kb = key.as_bytes();
-        self.stdin.write_all(&[CMD_RENDER_TILE]).map_err(|e| e.to_string())?;
+        self.stdin.write_all(&[CMD_RENDER_TILE_EX]).map_err(|e| e.to_string())?;
         self.stdin.write_all(&(kb.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
         self.stdin.write_all(kb).map_err(|e| e.to_string())?;
         self.stdin.write_all(&[variant]).map_err(|e| e.to_string())?;
@@ -518,6 +760,7 @@ impl WorkerClient {
         self.stdin.write_all(&y.to_le_bytes()).map_err(|e| e.to_string())?;
         self.stdin.write_all(&w.to_le_bytes()).map_err(|e| e.to_string())?;
         self.stdin.write_all(&h.to_le_bytes()).map_err(|e| e.to_string())?;
+        self.stdin.write_all(&[if sharpen { 1u8 } else { 0u8 }]).map_err(|e| e.to_string())?;
         self.stdin.flush().map_err(|e| e.to_string())?;
         self.read_response()
     }
@@ -543,6 +786,10 @@ impl Drop for WorkerClient {
         let _ = self.stdin.flush();
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some((map, path)) = self.shm.take() {
+            drop(map);
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -707,6 +954,82 @@ mod tests {
 
         drop(tf);
         assert!(!saved_path.exists(), "shared temp PDF should be unlinked on Drop");
+    }
+
+    #[test]
+    fn worker_protocol_shm_and_sharpen_work_end_to_end() {
+        let pdf = sample_pdf();
+        let lib_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("pdfium/bundle").join(
+            if cfg!(target_os = "macos") {
+                "libpdfium.dylib"
+            } else if cfg!(target_os = "windows") {
+                "pdfium.dll"
+            } else {
+                "libpdfium.so"
+            },
+        );
+        let lib = Pdfium::bind_to_library(&lib_path).expect("bind pdfium");
+
+        let shm_path = std::env::temp_dir().join(format!("foenix_shm_test_{}.bin", std::process::id()));
+        let shm_size = 64 * 64 * 4usize;
+        {
+            let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&shm_path).unwrap();
+            f.set_len(shm_size as u64).unwrap();
+        }
+        let map = unsafe {
+            let f = OpenOptions::new().read(true).write(true).open(&shm_path).unwrap();
+            MmapMut::map_mut(&f).unwrap()
+        };
+
+        let mut req = Vec::new();
+        let key = b"doc_shm";
+        let sp = shm_path.to_str().unwrap().as_bytes();
+        // Attach SHM
+        req.push(CMD_ATTACH_SHM);
+        req.extend_from_slice(&(sp.len() as u32).to_le_bytes());
+        req.extend_from_slice(sp);
+        req.extend_from_slice(&(shm_size as u32).to_le_bytes());
+        // Sync PDF
+        req.push(CMD_SYNC_DOC);
+        req.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        req.extend_from_slice(key);
+        req.push(0u8);
+        req.extend_from_slice(&(pdf.len() as u32).to_le_bytes());
+        req.extend_from_slice(&pdf);
+        // Render sharpened 32x32 tile straight into SHM!
+        req.push(CMD_RENDER_TILE_EX);
+        req.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        req.extend_from_slice(key);
+        req.push(0u8);
+        req.extend_from_slice(&0i32.to_le_bytes());
+        req.extend_from_slice(&1.0f32.to_le_bytes());
+        req.extend_from_slice(&10.0f32.to_le_bytes());
+        req.extend_from_slice(&10.0f32.to_le_bytes());
+        req.extend_from_slice(&32u32.to_le_bytes());
+        req.extend_from_slice(&32u32.to_le_bytes());
+        req.push(1u8); // sharpen = true
+        req.push(CMD_QUIT);
+
+        let mut resp = Vec::new();
+        worker_loop(lib.as_ref(), &mut Cursor::new(req), &mut resp).expect("worker loop shm");
+
+        let mut cur = Cursor::new(resp);
+        let mut magic = [0u8; 4];
+        cur.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, MAGIC);
+        // Attach SHM reply OK
+        assert_eq!(read_u8(&mut cur).unwrap(), REPLY_OK);
+        assert_eq!(read_u32(&mut cur).unwrap(), 0);
+        // Sync reply OK
+        assert_eq!(read_u8(&mut cur).unwrap(), REPLY_OK);
+        assert_eq!(read_u32(&mut cur).unwrap(), 0);
+        // Render reply SHM_OK (only 5 header bytes on wire, pixels in mmap!)
+        assert_eq!(read_u8(&mut cur).unwrap(), REPLY_SHM_OK);
+        assert_eq!(read_u32(&mut cur).unwrap() as usize, 32 * 32 * 4);
+        assert_eq!(&map[0..4], &[255, 0, 0, 255]);
+
+        drop(map);
+        let _ = std::fs::remove_file(&shm_path);
     }
 
     /// Manual real-file benchmark:
