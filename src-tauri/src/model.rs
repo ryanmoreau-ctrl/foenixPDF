@@ -197,6 +197,9 @@ pub struct Markup {
     /// `#SubmittalReview`), preserved on save so AEC PDF keeps its identity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stamp_name: Option<String>,
+    /// ID of the foenixPDF `StampTemplate` that placed this stamp (carried opaquely).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stamp_template_id: Option<String>,
     /// Optional compositing blend mode (e.g. `"multiply"`, `"darken"`, `"screen"`)
     /// carried by an imported AEC PDF stamp's `/AP /N` so screen display matches
     /// the PDF's `/BM` compositing over the drawing canvas.
@@ -399,6 +402,7 @@ impl Default for Markup {
             callout_box: None,
             external_nm: None,
             stamp_name: None,
+            stamp_template_id: None,
             blend_mode: None,
             color_process: None,
             color_source: None,

@@ -75,6 +75,7 @@ import { ALT_KEY, canGroupSelection, cleanOrphanGroups, remapGroupIds } from "..
 import { flagsAcross, guidesAcross, spacesAcross } from "../core/repage";
 import { convertDeletedSpaceFlags } from "../core/flags";
 import { allSpacesOf } from "../core/spaces";
+import type { StampEditSession } from "../core/stampEditor";
 
 export interface MarkupLayer {
   name: string;
@@ -122,6 +123,8 @@ export interface OpenDoc {
    * rewrote it, cleared by a save. See `docSource`.
    */
   bytesDiverged?: boolean;
+  /** Present when this tab is an active Bluebeam-style Visual Stamp Editor session. */
+  stampEdit?: StampEditSession;
   ocrText: Record<number, string>;
   scrollTop: number; // viewport scroll restore
 }
@@ -1529,6 +1532,7 @@ export const useDocStore = create<DocStore>((set, get) => ({
       formFields: doc.formFields,
       flags: doc.flags,
       guides: doc.guides,
+      stampEdit: doc.stampEdit,
       ...patch,
       dirty: true,
       bytesDiverged: true,
@@ -1613,6 +1617,7 @@ export const useDocStore = create<DocStore>((set, get) => ({
       guides: snap.pageMap ? guidesAcross(doc.guides, snap, dir) : (snap.guides ?? doc.guides),
       layers: doc.layers,
       meta: doc.meta,
+      stampEdit: doc.stampEdit,
       dirty: true,
       bytesDiverged: true,
     });

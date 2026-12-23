@@ -570,7 +570,13 @@ function ToolButton({ id, title, shortcut }: { id: ToolId; title: string; shortc
     <button
       className={`tb-btn ${!sketchMode && tool === id ? "active" : ""}`}
       title={shortcut ? `${title} (${shortcut})` : title}
-      onClick={() => setTool(id === "match-props" && tool === "match-props" ? "select" : id)}
+      onClick={() => {
+        if (id === "stamp") {
+          useAppStore.getState().armLastStamp();
+          return;
+        }
+        setTool(id === "match-props" && tool === "match-props" ? "select" : id);
+      }}
     >
       <Icon name={id} />
     </button>

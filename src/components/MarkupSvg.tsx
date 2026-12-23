@@ -1223,6 +1223,7 @@ function markupBody(m: Markup, ctx: MarkupRenderCtx, dimmed?: boolean, hideText?
             </g>
           );
         }
+        const imgBm = m.blendMode as React.CSSProperties["mixBlendMode"] | undefined;
         return (
           <image
             href={m.imageData}
@@ -1232,7 +1233,10 @@ function markupBody(m: Markup, ctx: MarkupRenderCtx, dimmed?: boolean, hideText?
             height={h}
             opacity={opacity}
             preserveAspectRatio="xMidYMid meet"
-            style={dark && invertPhotos ? { filter: "invert(1) hue-rotate(180deg)" } : undefined}
+            style={{
+              ...(dark && invertPhotos ? { filter: "invert(1) hue-rotate(180deg)" } : {}),
+              ...(imgBm ? { mixBlendMode: dark && imgBm === "multiply" ? "screen" : imgBm } : {}),
+            }}
           />
         );
       }
@@ -1249,8 +1253,9 @@ function markupBody(m: Markup, ctx: MarkupRenderCtx, dimmed?: boolean, hideText?
       const fontSize = Math.max(4, baseSize * k);
       const step = fontSize * 1.2;
       const topY = p.y + (h - step * lines.length) / 2;
+      const textBm = m.blendMode as React.CSSProperties["mixBlendMode"] | undefined;
       return (
-        <g>
+        <g style={textBm ? { mixBlendMode: dark && textBm === "multiply" ? "screen" : textBm } : undefined}>
           <rect
             x={p.x}
             y={p.y}

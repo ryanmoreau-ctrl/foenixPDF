@@ -20,6 +20,7 @@ import { askChoice, askConfirm, showAlert } from "./ask";
 import { uid } from "./id";
 import { computeLegendRows } from "./legend";
 import { fittedBoxSize } from "./textLayout";
+import { exportStampFromTab, saveStampFromTab } from "./stampEditor";
 import { caseLabel, caseMarkup, hasCaseText, nextCase, type TextCase } from "./textCase";
 import { canMirror, drawnBBox, mirrorAxis, mirrorMarkup } from "./geometry";
 import type { Markup } from "../types";
@@ -118,6 +119,11 @@ export async function saveActiveDocument(saveAs = false, flatten = false, recove
   const store = useDocStore.getState();
   const initialDoc = store.active();
   if (!initialDoc) return;
+  if (initialDoc.stampEdit) {
+    if (saveAs) await exportStampFromTab(initialDoc.id);
+    else await saveStampFromTab(initialDoc.id);
+    return;
+  }
   await awaitHydration(initialDoc.id);
   const doc = useDocStore.getState().docs.find((d) => d.id === initialDoc.id);
   if (!doc) return;

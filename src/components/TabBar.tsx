@@ -184,6 +184,21 @@ export function TabBar() {
           title={d.path ?? d.name}
         >
           <span className="tab-name">
+            {d.stampEdit && (
+              <svg
+                width={12}
+                height={12}
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="#2563eb"
+                strokeWidth={1.8}
+                style={{ verticalAlign: "-2px", marginRight: 4 }}
+                aria-hidden
+              >
+                <rect x="2" y="4" width="12" height="8" rx="1.5" />
+                <path d="M5 8h6" />
+              </svg>
+            )}
             {d.dirty ? "● " : ""}
             {d.name}
           </span>

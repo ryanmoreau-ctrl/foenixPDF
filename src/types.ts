@@ -700,6 +700,8 @@ export interface Markup {
   externalNm?: string;
   /** Original PDF `/Name` of an imported `/Stamp` annotation (preserved on save for AEC PDF). */
   stampName?: string;
+  /** ID of the foenixPDF `StampTemplate` that placed this stamp (enables Properties → Modify Stamp). */
+  stampTemplateId?: string;
   /** Optional blend mode (e.g. `"multiply"`) carried by an imported AEC PDF stamp appearance. */
   blendMode?: string;
   /**

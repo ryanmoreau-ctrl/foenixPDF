@@ -4096,6 +4096,60 @@ mod tests {
         assert_eq!(read.markups[0].text_margin, Some(18.0));
     }
 
+    /// Stamps carrying `blendMode` ("multiply" / "darken") emit `/BM` in their
+    /// appearance ExtGState and round-trip `stampTemplateId` cleanly via XMP.
+    #[test]
+    fn stamp_blend_mode_and_template_id_roundtrip() {
+        let m = Markup {
+            id: "st1".into(),
+            kind: "stamp".into(),
+            points: vec![Pt { x: 80.0, y: 120.0 }],
+            text: Some("APPROVED".into()),
+            width: Some(140.0),
+            height: Some(40.0),
+            color: "#15803d".into(),
+            opacity: 1.0,
+            blend_mode: Some("multiply".into()),
+            stamp_name: Some("APPROVED".into()),
+            stamp_template_id: Some("st-approved".into()),
+            ..Default::default()
+        };
+        let (doc, annots) = save_and_read(vec![m.clone()]);
+        let a = annot_named(&annots, "st1");
+        let ap_ref = a.get(b"AP").unwrap().as_dict().unwrap().get(b"N").unwrap().as_reference().unwrap();
+        let ap_stream = doc.get_object(ap_ref).unwrap().as_stream().unwrap();
+        let ext_gs = ap_stream
+            .dict
+            .get(b"Resources")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"ExtGState")
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        let has_multiply = ext_gs.iter().any(|(_, v)| {
+            let d = match v {
+                Object::Reference(id) => doc.get_dictionary(*id).ok(),
+                Object::Dictionary(d) => Some(d),
+                _ => None,
+            };
+            d.and_then(|gs| gs.get(b"BM").ok())
+                .and_then(|bm| bm.as_name().ok())
+                == Some(b"Multiply")
+        });
+        assert!(has_multiply, "multiply stamp must write /BM /Multiply in its appearance ExtGState");
+
+        let payload = SavePayload { markups: vec![m], ..Default::default() };
+        let out = std::env::temp_dir().join(format!("foenix-stamp-tpl-{}.pdf", std::process::id()));
+        apply_payload_and_save(Document::load_mem(&make_pdf(1)).unwrap(), out.to_str().unwrap(), &payload, false).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        let _ = std::fs::remove_file(&out);
+        let read = extract_foenix_data(None, Some(bytes)).unwrap().unwrap();
+        assert_eq!(read.markups[0].stamp_template_id.as_deref(), Some("st-approved"));
+        assert_eq!(read.markups[0].blend_mode.as_deref(), Some("multiply"));
+    }
+
     /// The top-level outline items of a document: (title bytes, marked as ours).
     fn outline_items(doc: &Document) -> Vec<(Vec<u8>, bool)> {
         let root = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();

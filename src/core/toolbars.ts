@@ -411,7 +411,7 @@ export const BUILTIN_TOOLBARS: ToolbarDef[] = [
       tool("highlight", "Highlight", "H"),
       tool("underline", "Underline", "U"),
       tool("strikeout", "Strikethrough"),
-      tool("stamp", "Stamp", "K"),
+      tool("stamp", "Stamp (Last Used)", "S"),
       tool("image", "Image"),
       tool("eraser", "Eraser", "E"),
     ],

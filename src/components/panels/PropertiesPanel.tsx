@@ -48,6 +48,8 @@ import { IS_MAC, useParaEdit, type StyleFlag } from "../../core/paraEditBridge";
 import { isCaseType, TEXT_CASES, type TextCase } from "../../core/textCase";
 import { changeSelectionCase } from "../../core/actions";
 import { selectedGroupSubMember, selectedWholeGroup } from "../../core/groups";
+import { modifyPlacedStamp } from "../../core/stampEditor";
+import { exportStampAsPdf, allStampTemplates } from "../../core/stamps";
 
 const BOX_SHAPES: { id: BoxShape; label: string }[] = [
   { id: "rect", label: "Rectangle" },
@@ -942,6 +944,52 @@ function SelectionView({ sel, docId }: { sel: Markup[]; docId: string }) {
           <Row label="Segment labels">
             <input type="checkbox" checked={!!first.showSegments} onChange={(e) => apply({ showSegments: e.target.checked })} />
           </Row>
+        </>
+      )}
+      {first.type === "stamp" && (
+        <>
+          <Row label="Blend mode">
+            <select
+              value={first.blendMode ?? "normal"}
+              onChange={(e) => apply({ blendMode: e.target.value === "normal" ? undefined : e.target.value })}
+            >
+              <option value="normal">Normal</option>
+              <option value="multiply">Multiply</option>
+              <option value="darken">Darken</option>
+            </select>
+          </Row>
+          {sel.length === 1 && (
+            <Row label="Stamp" group>
+              <span className="prop-inline">
+                <button
+                  type="button"
+                  className="mini-btn"
+                  title="Open this stamp in the visual Stamp Editor (Bluebeam-style Modify)"
+                  onClick={() => void modifyPlacedStamp(first)}
+                >
+                  ✎ Modify…
+                </button>
+                <button
+                  type="button"
+                  className="mini-btn"
+                  title="Export this stamp as a standalone .pdf stamp file"
+                  onClick={() => {
+                    const ap = useAppStore.getState();
+                    const found = allStampTemplates(ap.customStamps).find(
+                      (t) => t.id === first.stampTemplateId || t.name === first.stampName,
+                    );
+                    if (found) {
+                      void exportStampAsPdf(found, prefs).then((p) => p && ap.setStatus(`Exported stamp PDF to ${p}`));
+                    } else {
+                      void modifyPlacedStamp(first);
+                    }
+                  }}
+                >
+                  Export .pdf
+                </button>
+              </span>
+            </Row>
+          )}
         </>
       )}
       {first.type === "measure-count" && (

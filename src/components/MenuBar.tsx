@@ -26,6 +26,7 @@ import { ALT_KEY, canGroupSelection, canUngroupSelection } from "../core/groups"
 import { openSetScaleDialog, startPageCalibration } from "./SetScaleDialog";
 import { SKETCH_TOOLS, sketchDimsTarget } from "../core/sketch";
 import { addUnlinkedFlag } from "../core/flagActions";
+import { allStampTemplates, importStampFile, resolveLastStamp, stampHasDynamicTokens } from "../core/stamps";
 
 /**
  * What each page operation asks for. These used to be one nested ternary inside
@@ -60,7 +61,7 @@ Ctrl+Shift+F Fit text box / callout to its text
 Shift+F3 Change case: ALL CAPS → lowercase → Sentence case
 Ctrl+wheel Zoom · Space+drag Pan
 V Select · F Pen (Shift+F Highlighter) · Alt+F Flag · L Line · R Rectangle
-P Polyline · T Text · Q Callout · N Note · H Highlight · A Area
+P Polyline · T Text · Q Callout · N Note · H Highlight · S Stamp (Last Used) · A Area
 Del Delete · Esc Deselect/cancel · Arrows Nudge
 
 Polygon/polyline tools: click to add points, click the start
@@ -365,12 +366,64 @@ function MenuDropdown({ label, onClose }: { label: string; onClose: () => void }
           ],
         },
         {
+          label: "Stamp",
+          submenu: (() => {
+            const allStamps = allStampTemplates(app.customStamps);
+            const last = resolveLastStamp(app.customStamps, app.lastStampId, app.pendingStampTemplate, app.pendingStamp);
+            return [
+              {
+                label: `Last Stamp Used (${last.name})`,
+                shortcut: "S",
+                disabled: !hasDoc,
+                action: () => app.armLastStamp(),
+              },
+              { sep: true, label: "" },
+              ...allStamps.slice(0, 22).map((t) => ({
+                label: `${stampHasDynamicTokens(t) ? "⚡ " : ""}${t.name}`,
+                disabled: !hasDoc,
+                checked: app.tool === "stamp" && last.id === t.id,
+                action: () => app.armStampTemplate(t),
+              })),
+              { sep: true, label: "" },
+              { label: "Create Stamp…", action: () => app.openDialog("createStamp") },
+              { label: "Edit / Manage Stamps…", action: () => app.openDialog("stampPicker") },
+              {
+                label: "Import Stamp (.pdf / Image)…",
+                action: () => {
+                  const input = document.createElement("input");
+                  input.type = "file";
+                  input.multiple = true;
+                  input.accept = "application/pdf,.pdf,image/png,image/jpeg,image/webp";
+                  input.onchange = async () => {
+                    const files = Array.from(input.files ?? []);
+                    let imported = null;
+                    let count = 0;
+                    for (const f of files) {
+                      const tpl = await importStampFile(f);
+                      if (tpl) {
+                        app.addCustomStamp(tpl);
+                        imported = tpl;
+                        count++;
+                      }
+                    }
+                    if (count > 0 && imported) {
+                      if (hasDoc) app.armStampTemplate(imported);
+                      app.setStatus(`Imported ${count} stamp${count === 1 ? "" : "s"}`);
+                    }
+                  };
+                  input.click();
+                },
+              },
+            ];
+          })(),
+        },
+        {
           label: "Markup & Review",
           disabled: !hasDoc,
           submenu: [
             { label: "Cloud+ (Cloud + Callout)", action: () => app.setTool("cloudplus") },
             { label: "Witness-Line Dimension", action: () => app.setTool("dimension") },
-            { label: "Stamps (Dynamic & Image)…", action: () => app.openDialog("stampPicker") },
+            { label: "Stamps (Edit & Manage)…", shortcut: "S", action: () => app.openDialog("stampPicker") },
             { label: "Hyperlink", action: () => app.setTool("hyperlink") },
             { label: "Flag (Linked)", shortcut: "Alt+F", action: () => app.setTool("flag") },
             { label: "Add Unlinked Flag", action: () => addUnlinkedFlag() },

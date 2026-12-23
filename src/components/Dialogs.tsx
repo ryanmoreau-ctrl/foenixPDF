@@ -53,7 +53,8 @@ const OptimizeDialog = lazy(() => import("./WorkflowDialogs").then((m) => ({ def
 const PdfSummaryDialog = lazy(() => import("./WorkflowDialogs").then((m) => ({ default: m.PdfSummaryDialog })));
 const QuantityLinkDialog = lazy(() => import("./WorkflowDialogs").then((m) => ({ default: m.QuantityLinkDialog })));
 const SecurityDialog = lazy(() => import("./WorkflowDialogs").then((m) => ({ default: m.SecurityDialog })));
-const StampPickerDialog = lazy(() => import("./WorkflowDialogs").then((m) => ({ default: m.StampPickerDialog })));
+const StampPickerDialog = lazy(() => import("./StampDialogs").then((m) => ({ default: m.StampPickerDialog })));
+const CreateStampDialog = lazy(() => import("./StampDialogs").then((m) => ({ default: m.CreateStampDialog })));
 const StatusSetsDialog = lazy(() => import("./WorkflowDialogs").then((m) => ({ default: m.StatusSetsDialog })));
 
 
@@ -148,6 +149,9 @@ export function Dialogs() {
       break;
     case "stampPicker":
       content = <StampPickerDialog onClose={close} />;
+      break;
+    case "createStamp":
+      content = <CreateStampDialog onClose={close} />;
       break;
     case "viewer3d":
       content = <ThreeDViewerModal onClose={close} />;

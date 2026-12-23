@@ -33,7 +33,7 @@ import {
 import { appearanceOf } from "../core/appearance";
 import { presetShapes } from "../core/toolShape";
 import { sanitizeSketchScale, sanitizeSketchUnit, SKETCH_TOOLS, type SketchToolId } from "../core/sketch";
-import type { StampTemplate } from "../core/stamps";
+import { resolveLastStamp, type StampTemplate } from "../core/stamps";
 import type { MacroPreset } from "../core/macros";
 import {
   clampThumbSize,
@@ -261,6 +261,7 @@ export type DialogId =
   | "profiles"
   | "toolbars"
   | "stampPicker"
+  | "createStamp"
   | "about"
   | "compare"
   | "newPdf"
@@ -495,13 +496,21 @@ interface AppStore {
   /** Pending stamp text chosen in stamp picker */
   pendingStamp: string;
   setPendingStamp: (s: string) => void;
-  /** Full stamp template (dynamic tokens / image stamp) chosen in stamp picker. */
+  /** Full stamp template (dynamic tokens / image / composed stamp) chosen in stamp picker. */
   pendingStampTemplate: StampTemplate | null;
   setPendingStampTemplate: (t: StampTemplate | null) => void;
-  /** User-created custom stamps (persisted). */
+  /** ID of the most recently used stamp template (armed by hotkey `S`, persisted). */
+  lastStampId: string | null;
+  setLastStampId: (id: string | null) => void;
+  /** Arm the Stamp tool with a specific template and record it as Last Stamp Used. */
+  armStampTemplate: (t: StampTemplate) => void;
+  /** Hotkey `S`: arm the Stamp tool with the last stamp used. */
+  armLastStamp: () => void;
+  /** User-created custom stamps & built-in overrides (persisted). */
   customStamps: StampTemplate[];
   addCustomStamp: (t: StampTemplate) => void;
   deleteCustomStamp: (id: string) => void;
+  resetBuiltinStamp: (id: string) => void;
 
   /** User-saved macros/scripts (persisted). */
   customMacros: MacroPreset[];
@@ -1340,14 +1349,59 @@ export const useAppStore = create<AppStore>((set, get) => ({
   pendingStamp: "APPROVED",
   setPendingStamp: (s) => set({ pendingStamp: s }),
   pendingStampTemplate: null,
-  setPendingStampTemplate: (t) => set({ pendingStampTemplate: t, ...(t ? { pendingStamp: t.text ?? t.name } : {}) }),
+  setPendingStampTemplate: (t) =>
+    set({
+      pendingStampTemplate: t,
+      ...(t ? { pendingStamp: t.text ?? t.name } : {}),
+    }),
+  lastStampId: null,
+  setLastStampId: (id) => {
+    if (get().lastStampId === id) return;
+    set({ lastStampId: id });
+    void get().persistSettings();
+  },
+  armStampTemplate: (t) => {
+    set({
+      pendingStampTemplate: t,
+      pendingStamp: t.text ?? t.name,
+      lastStampId: t.id,
+    });
+    get().setTool("stamp");
+    get().setStatus(`Stamp: “${t.name}” — click or drag on the page to place (S = last stamp · Esc to cancel)`);
+    void get().persistSettings();
+  },
+  armLastStamp: () => {
+    const s = get();
+    const tpl = resolveLastStamp(s.customStamps, s.lastStampId, s.pendingStampTemplate, s.pendingStamp);
+    set({
+      pendingStampTemplate: tpl,
+      pendingStamp: tpl.text ?? tpl.name,
+      lastStampId: tpl.id,
+    });
+    get().setTool("stamp");
+    get().setStatus(`Stamp (Last Used): “${tpl.name}” — click or drag to place (Esc to cancel)`);
+  },
   customStamps: [],
   addCustomStamp: (t) => {
-    set((s) => ({ customStamps: [...s.customStamps.filter((x) => x.id !== t.id), t] }));
+    set((s) => ({
+      customStamps: [...s.customStamps.filter((x) => x.id !== t.id), t],
+      ...(s.pendingStampTemplate?.id === t.id ? { pendingStampTemplate: t, pendingStamp: t.text ?? t.name } : {}),
+    }));
     void get().persistSettings();
   },
   deleteCustomStamp: (id) => {
-    set((s) => ({ customStamps: s.customStamps.filter((x) => x.id !== id) }));
+    set((s) => ({
+      customStamps: s.customStamps.filter((x) => x.id !== id),
+      ...(s.pendingStampTemplate?.id === id ? { pendingStampTemplate: null } : {}),
+      ...(s.lastStampId === id ? { lastStampId: null } : {}),
+    }));
+    void get().persistSettings();
+  },
+  resetBuiltinStamp: (id) => {
+    set((s) => ({
+      customStamps: s.customStamps.filter((x) => x.id !== id),
+      ...(s.pendingStampTemplate?.id === id ? { pendingStampTemplate: null } : {}),
+    }));
     void get().persistSettings();
   },
 
@@ -1510,6 +1564,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
         }
         if (parsed.customHatches) set({ customHatches: parsed.customHatches });
         if (Array.isArray(parsed.customStamps)) set({ customStamps: parsed.customStamps });
+        if (typeof parsed.lastStampId === "string" || parsed.lastStampId === null) {
+          set({ lastStampId: parsed.lastStampId });
+        }
         if (Array.isArray(parsed.customMacros)) set({ customMacros: parsed.customMacros });
         if (parsed.toolbars) set({ toolbars: sanitizeToolbarSettings(parsed.toolbars) });
       }
@@ -1549,6 +1606,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
             sketchUnit: s.sketchUnit,
             customHatches: s.customHatches,
             customStamps: s.customStamps,
+            lastStampId: s.lastStampId,
             customMacros: s.customMacros,
             customScalePresets: s.customScalePresets,
             toolbars: s.toolbars,

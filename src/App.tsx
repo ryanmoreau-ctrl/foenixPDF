@@ -16,7 +16,9 @@ import { useAppStore, type ToolId } from "./store/appStore";
 import { useDocStore } from "./store/docStore";
 import { useToolChest } from "./store/toolchestStore";
 import { useSetsStore } from "./store/setsStore";
-import { BUILTIN_STAMPS } from "./core/stamps";
+import { allStampTemplates, importStampFile, resolveLastStamp, stampHasDynamicTokens } from "./core/stamps";
+import { openStampInEditor } from "./core/stampEditor";
+import { StampEditorBar } from "./components/StampEditorBar";
 import { openFilesInteractive, openPath, saveActiveDocument, printActiveDocument, openBytes, fitSelectionToText, flipSelection, changeSelectionCase, closeDocumentInteractive } from "./core/actions";
 import { isTauri, isOpenable, setConvertMenu } from "./core/commands";
 import { runOcrOn } from "./core/ocr";
@@ -47,7 +49,7 @@ const TOOL_KEYS: Record<string, ToolId> = {
   n: "note",
   h: "highlight",
   u: "underline",
-  k: "stamp",
+  s: "stamp",
   a: "measure-area",
   e: "eraser",
   c: "cloud",
@@ -87,52 +89,95 @@ function isEditable(t: EventTarget | null): boolean {
   return !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable);
 }
 
-const STAMPS = ["APPROVED", "REJECTED", "REVISED", "REVIEWED", "RFI", "AS-BUILT", "PRELIMINARY", "FOR CONSTRUCTION", "NOT FOR CONSTRUCTION", "VOID", "CONFIDENTIAL", "DRAFT"];
-
 function StampPalette() {
+  const customStamps = useAppStore((s) => s.customStamps);
+  const lastStampId = useAppStore((s) => s.lastStampId);
   const pending = useAppStore((s) => s.pendingStamp);
-  const setPending = useAppStore((s) => s.setPendingStamp);
-  const setTpl = useAppStore((s) => s.setPendingStampTemplate);
+  const pendingTpl = useAppStore((s) => s.pendingStampTemplate);
+  const armStampTemplate = useAppStore((s) => s.armStampTemplate);
+  const addCustomStamp = useAppStore((s) => s.addCustomStamp);
   const openDialog = useAppStore((s) => s.openDialog);
+  const setStatus = useAppStore((s) => s.setStatus);
+
+  const all = allStampTemplates(customStamps);
+  const active = resolveLastStamp(customStamps, lastStampId, pendingTpl, pending);
+
+  const quickImport = () => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.multiple = true;
+    input.accept = "application/pdf,.pdf,image/png,image/jpeg,image/webp";
+    input.onchange = async () => {
+      const files = Array.from(input.files ?? []);
+      let last = null;
+      let count = 0;
+      for (const f of files) {
+        const tpl = await importStampFile(f);
+        if (tpl) {
+          addCustomStamp(tpl);
+          last = tpl;
+          count++;
+        }
+      }
+      if (count > 0 && last) {
+        armStampTemplate(last);
+        setStatus(`Imported ${count} stamp${count === 1 ? "" : "s"} — ready to place (S = last stamp)`);
+      }
+    };
+    input.click();
+  };
+
   return (
     <div className="stamp-palette">
-      {STAMPS.map((s) => (
-        <button
-          key={s}
-          className={`stamp-chip ${pending === s ? "active" : ""}`}
-          onClick={() => {
-            setTpl(null);
-            setPending(s);
-          }}
-        >
-          {s}
-        </button>
-      ))}
-      {BUILTIN_STAMPS.filter((t) => t.kind === "dynamic").map((t) => (
-        <button
-          key={t.id}
-          className="stamp-chip"
-          title={t.text}
-          onClick={() => setTpl(t)}
-        >
-          ⚡ {t.name.split(" ")[0]}
-        </button>
-      ))}
-      <button className="stamp-chip" onClick={() => openDialog("stampPicker")}>
-        Dynamic / Image Stamps…
+      <button
+        className="stamp-chip stamp-chip-action"
+        title="Create a new custom or dynamic stamp in the visual Stamp Editor"
+        onClick={() => openDialog("createStamp")}
+      >
+        + Create Stamp…
       </button>
       <button
-        className="stamp-chip"
-        onClick={async () => {
-          const t = await askText({ title: "Custom stamp", message: "Text for the stamp:", initial: "MY STAMP" });
-          if (t) {
-            setTpl(null);
-            setPending(t.toUpperCase());
-          }
-        }}
+        className="stamp-chip stamp-chip-action"
+        title={`Edit “${active.name}” in the visual Stamp Editor`}
+        onClick={() => void openStampInEditor(active)}
       >
-        Custom…
+        ✎ Edit “{active.name}”
       </button>
+      <button
+        className="stamp-chip stamp-chip-action"
+        title="Browse, edit, duplicate, export, or manage all stamps"
+        onClick={() => openDialog("stampPicker")}
+      >
+        Edit Stamps…
+      </button>
+      <button
+        className="stamp-chip stamp-chip-action"
+        title="Import .pdf, .png, .jpg, or .webp stamp files"
+        onClick={quickImport}
+      >
+        Import…
+      </button>
+      <span className="stamp-palette-sep" />
+      {all.map((t) => {
+        const isActive = active.id === t.id;
+        const isDyn = stampHasDynamicTokens(t);
+        return (
+          <button
+            key={t.id}
+            className={`stamp-chip ${isActive ? "active" : ""}`}
+            style={{
+              borderColor: t.color,
+              color: isActive ? "#fff" : t.color,
+              background: isActive ? t.color : "transparent",
+            }}
+            title={t.text ? `${t.name}\n${t.text}` : t.name}
+            onClick={() => armStampTemplate(t)}
+          >
+            {isDyn ? "⚡ " : ""}
+            {t.name}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -695,7 +740,10 @@ export default function App() {
       // Shift picks the second tool on the key, and falls back to the first when
       // the key has only one — so Shift+R is still Rectangle.
       const pick = e.shiftKey ? SHIFT_TOOL_KEYS[key] ?? TOOL_KEYS[key] : TOOL_KEYS[key];
-      if (pick && !e.altKey) ap.setTool(pick);
+      if (pick && !e.altKey) {
+        if (pick === "stamp") ap.armLastStamp();
+        else ap.setTool(pick);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -707,6 +755,7 @@ export default function App() {
       <Toolbar />
       {tool === "stamp" && <StampPalette />}
       <TabBar />
+      <StampEditorBar />
       <div className="app-main">
         <Sidebar side="left" />
         {activeDocId ? (

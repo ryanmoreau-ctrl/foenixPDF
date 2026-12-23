@@ -3210,8 +3210,21 @@ pub fn alpha_states(m: &Markup) -> AlphaStates {
     let r = |v: f64| v.clamp(0.0, 1.0);
     let s = r(a.stroke);
     let differs = |v: f64| (v - s).abs() > 1e-6;
+    let bm = m.blend_mode.as_deref().and_then(|b| match b.to_ascii_lowercase().as_str() {
+        "multiply" => Some("Multiply"),
+        "darken" => Some("Darken"),
+        "screen" => Some("Screen"),
+        _ => None,
+    });
+    let base = (s < 1.0 - 1e-6 || bm.is_some()).then(|| {
+        let mut d = alpha_dict(s, s);
+        if let Some(mode) = bm {
+            d.set("BM", Object::Name(mode.as_bytes().to_vec()));
+        }
+        d
+    });
     AlphaStates {
-        base: (s < 1.0 - 1e-6).then(|| alpha_dict(s, s)),
+        base,
         fill: (has_fill(m) && differs(r(a.fill))).then(|| alpha_dict(r(a.fill), s)),
         hatch: (m.hatch.is_some() && differs(r(a.hatch))).then(|| alpha_dict(r(a.hatch), r(a.hatch))),
         text: (is_text_box(m) && differs(r(a.text))).then(|| alpha_dict(r(a.text), r(a.text))),

@@ -100,7 +100,8 @@ import { markupText } from "../core/pasteText";
 import { useContentEdit } from "./ContentEditLayer";
 import { FormLayer } from "./FormLayer";
 import { draftFor, type ViewportDraft } from "../core/viewports";
-import { resolveDynamicStamp } from "../core/stamps";
+import { expandStampTokens, resolveLastStamp, resolveStampForPlacement, stampNaturalSize } from "../core/stamps";
+import { modifyPlacedStamp } from "../core/stampEditor";
 import { allSpacesOf } from "../core/spaces";
 import { flagBoxSize, nextFlagTitle } from "../core/flags";
 import { adaptColorForDarkWorkspace, drawPhotoOverlay, normalizeDarkBg, type PhotoQuad } from "../core/workspaceDark";
@@ -502,6 +503,10 @@ function PageViewImpl({
   const customScalePresets = useAppStore((s) => s.customScalePresets);
   const pendingPreset = useAppStore((s) => s.pendingPreset);
   const pendingPresetSetId = useAppStore((s) => s.pendingPresetSetId);
+  const pendingStamp = useAppStore((s) => s.pendingStamp);
+  const pendingStampTemplate = useAppStore((s) => s.pendingStampTemplate);
+  const lastStampId = useAppStore((s) => s.lastStampId);
+  const customStamps = useAppStore((s) => s.customStamps);
   const toolSets = useToolChest((s) => s.sets);
   const pendingLeaderFor = useAppStore((s) => s.pendingLeaderFor);
   const toolDefaults = useAppStore((s) => s.toolDefaults);
@@ -2732,44 +2737,13 @@ function PageViewImpl({
     }
 
     if (tool === "stamp") {
-      const ap = useAppStore.getState();
-      const tpl = ap.pendingStampTemplate;
-      if (tpl) {
-        if ((tpl.kind === "image" || tpl.kind === "pdf") && tpl.imageData) {
-          const w = tpl.width ?? 120;
-          const h = tpl.height ?? 60;
-          finishCreate("stamp", [{ x: p.x - w / 2, y: p.y - h / 2 }], {
-            text: tpl.name,
-            subject: tpl.name,
-            color: tpl.color,
-            imageData: tpl.imageData,
-            width: w,
-            height: h,
-          });
-          return;
-        }
-        void resolveDynamicStamp(tpl.text || tpl.name, {
-          user: prefs.author,
-          fileName: doc.name,
-          page: pageIndex + 1,
-          totalPages: doc.numPages,
-        }).then((resolvedText) => {
-          if (resolvedText === null) return;
-          const w = tpl.width ?? Math.max(100, resolvedText.length * 7.8 + 24);
-          const h = tpl.height ?? 34;
-          finishCreate("stamp", [{ x: p.x - w / 2, y: p.y - h / 2 }], {
-            text: resolvedText,
-            subject: tpl.name,
-            color: tpl.color,
-            width: w,
-            height: h,
-          });
-        });
-        return;
-      }
-      const text = ap.pendingStamp;
-      const w = Math.max(90, text.length * 9 + 24);
-      finishCreate("stamp", [{ x: p.x - w / 2, y: p.y - 17 }], { text, width: w, height: 34 });
+      // Bluebeam-style click OR click-and-drag placement:
+      // - Click places the stamp centered at its natural size.
+      // - Drag scales the stamp proportionally to the dragged box.
+      const sp = snap(p, NO_EXCLUDE, e.altKey);
+      const g: Gesture = { kind: "draw", start: sp, cur: sp, client: { x: e.clientX, y: e.clientY } };
+      setGesture(g);
+      gestureRef.current = g;
       return;
     }
 
@@ -2925,8 +2899,8 @@ function PageViewImpl({
         setLeaderPos(snap(p, new Set([pendingLeaderTarget.id]), e.altKey));
         return;
       }
-      // Drag the tool chest ghost along with the cursor
-      if (tool === "place") {
+      // Drag the tool chest or stamp hover ghost along with the cursor
+      if (tool === "place" || tool === "stamp") {
         setPlacePos(snap(p, NO_EXCLUDE, e.altKey));
         return;
       }
@@ -3374,6 +3348,66 @@ function PageViewImpl({
         });
         return;
       }
+      if (t === "stamp") {
+        if (e.type === "pointercancel") return;
+        const ap = useAppStore.getState();
+        const tpl = resolveLastStamp(ap.customStamps, ap.lastStampId, ap.pendingStampTemplate, ap.pendingStamp);
+        const draggedBox = g.dragged && (w >= 10 || h >= 10);
+        void resolveStampForPlacement(
+          tpl,
+          {
+            user: prefs.author,
+            fileName: doc.name,
+            filePath: doc.path,
+            page: pageIndex + 1,
+            totalPages: doc.numPages,
+          },
+          prefs,
+        ).then((resolved) => {
+          if (!resolved) return;
+          let x: number;
+          let y: number;
+          let placeW = resolved.width;
+          let placeH = resolved.height;
+          if (draggedBox) {
+            const aspect = resolved.height / Math.max(1, resolved.width);
+            if (e.shiftKey) {
+              placeW = Math.max(16, w);
+              placeH = Math.max(12, h);
+            } else {
+              // Fit proportionally inside the dragged rect (Bluebeam default)
+              if (w * aspect <= h || h < 8) {
+                placeW = Math.max(16, w);
+                placeH = Math.max(12, placeW * aspect);
+              } else {
+                placeH = Math.max(12, h);
+                placeW = Math.max(16, placeH / aspect);
+              }
+            }
+            x = Math.min(a.x, b.x);
+            y = Math.min(a.y, b.y);
+          } else {
+            x = a.x - placeW / 2;
+            y = a.y - placeH / 2;
+          }
+          finishCreate("stamp", [{ x, y }], {
+            text: resolved.text,
+            subject: resolved.subject,
+            author: resolved.author || prefs.author,
+            color: resolved.color,
+            fillColor: resolved.fillColor,
+            opacity: resolved.opacity,
+            blendMode: resolved.blendMode,
+            imageData: resolved.imageData,
+            stampName: resolved.stampName,
+            stampTemplateId: resolved.stampTemplateId,
+            width: Math.round(placeW * 10) / 10,
+            height: Math.round(placeH * 10) / 10,
+          });
+          useAppStore.getState().setLastStampId(tpl.id);
+        });
+        return;
+      }
       if (t === "redact") {
         if (tiny) return;
         finishCreate("redact", [a, b], {
@@ -3787,6 +3821,14 @@ function PageViewImpl({
           openTextEditor(m);
         },
       },
+      ...(m.type === "stamp"
+        ? [
+            {
+              label: "Modify Stamp…",
+              onClick: () => void modifyPlacedStamp(m),
+            },
+          ]
+        : []),
       ...(m.type === "flag"
         ? [
             {
@@ -4416,6 +4458,37 @@ function PageViewImpl({
         if (!gesture.dragged) return null;
         return previewMarkup(t, pageIndex, boxPolygon(gesture.start, gesture.cur), d);
       }
+      if (t === "stamp") {
+        if (!gesture.dragged) return null;
+        const tpl = resolveLastStamp(customStamps, lastStampId, pendingStampTemplate, pendingStamp);
+        const nat = stampNaturalSize(tpl);
+        const dw = Math.abs(gesture.cur.x - gesture.start.x);
+        const dh = Math.abs(gesture.cur.y - gesture.start.y);
+        if (dw < 4 && dh < 4) return null;
+        const aspect = nat.h / Math.max(1, nat.w);
+        const pw = dw * aspect <= dh || dh < 8 ? Math.max(16, dw) : Math.max(16, dh / aspect);
+        const ph = pw * aspect;
+        const previewImg = tpl.previewPdf ?? tpl.imageData;
+        const previewTxt = !previewImg
+          ? expandStampTokens(tpl.text || tpl.name, {
+              user: prefs.author,
+              fileName: doc.name,
+              filePath: doc.path,
+              page: pageIndex + 1,
+              totalPages: doc.numPages,
+            })
+          : tpl.name;
+        return previewMarkup("stamp", pageIndex, [{ x: Math.min(gesture.start.x, gesture.cur.x), y: Math.min(gesture.start.y, gesture.cur.y) }], d, {
+          text: previewTxt,
+          color: tpl.color,
+          fillColor: tpl.fillColor ?? "",
+          opacity: (tpl.opacity ?? 1) * 0.65,
+          blendMode: tpl.blendMode !== "normal" ? tpl.blendMode : undefined,
+          imageData: previewImg,
+          width: pw,
+          height: ph,
+        });
+      }
       const pts = [gesture.start, gesture.cur];
       // A text box is one anchor plus width/height, not two points:
       // given the drag's two ends it drew its default 120pt box at the press
@@ -4444,7 +4517,7 @@ function PageViewImpl({
       return previewMarkup(tool as MarkupType, pageIndex, gesture.draftPoints, d);
     }
     return null;
-  }, [gesture, tool, toolDefaults, pageIndex]);
+  }, [gesture, tool, toolDefaults, pageIndex, customStamps, lastStampId, pendingStampTemplate, pendingStamp, prefs.author, doc.name, doc.path, doc.numPages]);
 
   /**
    * The calibration line as it is being drawn — the two points it spans and
@@ -4479,13 +4552,57 @@ function PageViewImpl({
    * that before the click rather than after.
    */
   const placeGhost: Markup[] = useMemo(() => {
+    if (tool === "stamp" && placePos && !gesture) {
+      const tpl = resolveLastStamp(customStamps, lastStampId, pendingStampTemplate, pendingStamp);
+      const { w, h } = stampNaturalSize(tpl);
+      const previewImg = tpl.previewPdf ?? tpl.imageData;
+      const previewTxt = !previewImg
+        ? expandStampTokens(tpl.text || tpl.name, {
+            user: prefs.author,
+            fileName: doc.name,
+            filePath: doc.path,
+            page: pageIndex + 1,
+            totalPages: doc.numPages,
+          })
+        : tpl.name;
+      return [
+        previewMarkup("stamp", pageIndex, [{ x: placePos.x - w / 2, y: placePos.y - h / 2 }], toolProps("stamp", toolDefaults), {
+          text: previewTxt,
+          color: tpl.color,
+          fillColor: tpl.fillColor ?? "",
+          opacity: tpl.opacity ?? 1,
+          blendMode: tpl.blendMode !== "normal" ? tpl.blendMode : undefined,
+          imageData: previewImg,
+          width: w,
+          height: h,
+        }),
+      ];
+    }
     if (tool !== "place" || !placePos || !pendingPreset) return [];
     const { preset: livePreset, toolSet: owningSet } = resolveLivePreset(toolSets, pendingPreset, pendingPresetSetId);
     const shapes = presetShapes(livePreset);
     if (shapes.length === 0) return [];
     const k = toolScaleFactor(livePreset, calibrationAt(doc.calibrations, pageIndex, placePos), owningSet);
     return placedShapes(scaleShapes(shapes, k), placePos).map((g) => presetPreviewMarkup(livePreset, g));
-  }, [tool, placePos, pendingPreset, pendingPresetSetId, toolSets, doc.calibrations, pageIndex]);
+  }, [
+    tool,
+    placePos,
+    gesture,
+    customStamps,
+    lastStampId,
+    pendingStampTemplate,
+    pendingStamp,
+    prefs.author,
+    doc.name,
+    doc.path,
+    doc.numPages,
+    toolDefaults,
+    pendingPreset,
+    pendingPresetSetId,
+    toolSets,
+    doc.calibrations,
+    pageIndex,
+  ]);
 
   const searchMatches = useMemo(() => {
     if (!textBoxes || !searchQuery.trim()) return [];
@@ -4638,8 +4755,15 @@ function PageViewImpl({
         pointerRef.current.over = false;
         setCycle(null);
         setLeaderPos(null);
+        setPlacePos(null);
       }}
     >
+      {/* Bluebeam-style Stamp Editor dimensions pill */}
+      {doc.stampEdit && (
+        <div className="stamp-edit-dims">
+          {(ptW / 72).toFixed(2)}″ × {(ptH / 72).toFixed(2)}″ ({Math.round(ptW)} × {Math.round(ptH)} pt)
+        </div>
+      )}
       {/*
         One canvas, covering only the visible slice of the page and positioned
         inside the page box. Its contents are composited from the tile cache —
@@ -4711,6 +4835,20 @@ function PageViewImpl({
         onDoubleClick={onDoubleClick}
         onContextMenu={onContextMenu}
       >
+        {/* Bluebeam-style dashed blue boundary outlining the Stamp Editor canvas */}
+        {doc.stampEdit && (
+          <rect
+            x={0.75 / scale}
+            y={0.75 / scale}
+            width={Math.max(0, ptW - 1.5 / scale)}
+            height={Math.max(0, ptH - 1.5 / scale)}
+            fill="none"
+            stroke="#2563eb"
+            strokeWidth={1.5 / scale}
+            strokeDasharray={`${6 / scale} ${4 / scale}`}
+            pointerEvents="none"
+          />
+        )}
         {/* Optional Drawing Grid */}
         {prefs.showGrid && (prefs.gridSpacing ?? 18) > 1 && (
           <>
