@@ -39,7 +39,7 @@ import { toolDefaultsFromMarkup } from "../../core/markupFactory";
 import { appearanceOf, hasFill } from "../../core/appearance";
 import { askText } from "../../core/ask";
 import { BUILTIN_FONTS, useInstalledFonts } from "../../core/fonts";
-import { cssFontFamily } from "../../core/textLayout";
+import { cssFontFamily, DEFAULT_TEXT_MARGIN } from "../../core/textLayout";
 import { NumberField } from "../NumberField";
 import { LineStylePicker } from "../LineStylePicker";
 import { LineWidthPicker } from "../LineWidthPicker";
@@ -248,6 +248,7 @@ function AppearanceRows({
     lineEnd?: LineEnding;
     endingFill?: string;
     calloutBoxed?: boolean;
+    textMargin?: number;
     boxShape?: BoxShape;
     leaderWidth?: number;
     hatch?: HatchFill;
@@ -418,14 +419,26 @@ function AppearanceRows({
         </>
       )}
       {caps.boxed && (
-        <Row label="Box border">
-          <input
-            type="checkbox"
-            title="Show or hide the box border"
-            checked={v.calloutBoxed !== false}
-            onChange={(e) => apply({ calloutBoxed: e.target.checked })}
-          />
-        </Row>
+        <>
+          <Row label="Box border">
+            <input
+              type="checkbox"
+              title="Show or hide the box border"
+              checked={v.calloutBoxed !== false}
+              onChange={(e) => apply({ calloutBoxed: e.target.checked })}
+            />
+          </Row>
+          <Row label="Text margin (pt)">
+            <NumberField
+              min={0}
+              max={200}
+              step={1}
+              title="Space between the box border and the text on all four sides, in points"
+              value={v.textMargin ?? DEFAULT_TEXT_MARGIN}
+              onChange={(n) => apply({ textMargin: Math.max(0, n) })}
+            />
+          </Row>
+        </>
       )}
       {caps.shape && (
         <Row label="Shape" group>
@@ -885,7 +898,7 @@ function SelectionView({ sel, docId }: { sel: Markup[]; docId: string }) {
       {spaceName && <div className="prop-static">Space: <b>{spaceName}</b></div>}
       <AppearanceRows
         caps={caps}
-        v={{ ...first, fillColor: first.fillColor ?? "", fillOpacity: fillAlpha(first), lineStart: ends.start, lineEnd: ends.end, endingFill: first.endingFill, calloutBoxed: first.calloutBoxed, boxShape: first.boxShape, leaderWidth: first.leaderWidth }}
+        v={{ ...first, fillColor: first.fillColor ?? "", fillOpacity: fillAlpha(first), lineStart: ends.start, lineEnd: ends.end, endingFill: first.endingFill, calloutBoxed: first.calloutBoxed, textMargin: first.textMargin, boxShape: first.boxShape, leaderWidth: first.leaderWidth }}
         apply={(patch) => apply(patch as Partial<Markup>)}
         colorDrag={colorDrag}
         textStyle={paraEdit.active && sel.length === 1 ? { current: paraEdit.style, toggle: paraEdit.toggle } : undefined}

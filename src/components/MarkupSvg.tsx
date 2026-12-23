@@ -6,7 +6,7 @@ import { measurementLabel, segmentReadouts } from "../core/measure";
 import { computeLegendRows } from "../core/legend";
 import { hatchSegments, type Bounds } from "../core/hatch";
 import { snapshotPreview } from "../core/snapshotPreview";
-import { boxLines, boxParagraphs, calloutBox, calloutLeaderEnds, cssFontFamily, decorationRules, lineColumns, lineMarkers, paragraphIndents, placeLines, segMeasure, shapeFrame, shapePolygon, shapeTextDy, textAlignOf, textColorOf, textColumn, textWidth } from "../core/textLayout";
+import { boxFirstBaselineOffset, boxLines, boxMinHeight, boxParagraphs, calloutBox, calloutLeaderEnds, cssFontFamily, decorationRules, lineColumns, lineMarkers, paragraphIndents, placeLines, segMeasure, shapeFrame, shapePolygon, shapeTextDy, textAlignOf, textColorOf, textColumn, textWidth } from "../core/textLayout";
 import { inkPath } from "../core/ink";
 import { dashArray } from "../core/lineStyles";
 import { DEFAULT_FLAG_COLOR, flagBoxSize, flagInkColor } from "../core/flags";
@@ -977,7 +977,15 @@ function markupBody(m: Markup, ctx: MarkupRenderCtx, dimmed?: boolean, hideText?
             strokeOpacity={opacity}
             strokeDasharray={dash}
           />
-          {!hideText && <BoxText m={pseudoBox} boxX={cb.x} boxW={cb.w} firstBaseline={cb.y + m.fontSize * 1.15} color={textColor} />}
+          {!hideText && (
+            <BoxText
+              m={pseudoBox}
+              boxX={cb.x}
+              boxW={cb.w}
+              firstBaseline={cb.y + (m.textMargin !== undefined ? boxFirstBaselineOffset(pseudoBox) : m.fontSize * 1.15)}
+              color={textColor}
+            />
+          )}
         </g>,
       );
     }
@@ -1045,7 +1053,7 @@ function markupBody(m: Markup, ctx: MarkupRenderCtx, dimmed?: boolean, hideText?
       const boxed = m.calloutBoxed !== false;
       // at least as tall as its lines, as a callout is: a box sized to its
       // text by an older version can need one more line now
-      const h = Math.max(m.height ?? 0, lines.length * m.fontSize * 1.25 + 6);
+      const h = Math.max(m.height ?? 0, boxMinHeight(m, lines.length));
       const shapeProps = {
         fill,
         fillOpacity: m.fillColor ? fillOp : 0,
@@ -1059,6 +1067,7 @@ function markupBody(m: Markup, ctx: MarkupRenderCtx, dimmed?: boolean, hideText?
       // a shaped box centres its text block (textLayout `shapeTextDy`, annotate.rs `shape_layout`)
       const dy = shapeTextDy(m, w, h, lines.length);
       const frame = shapeFrame(m.boxShape, p.x, p.y, w, h);
+      const firstBaseline = p.y + dy + boxFirstBaselineOffset(m);
       return (
         <g>
           {m.boxShape === "circle" ? (
@@ -1068,8 +1077,8 @@ function markupBody(m: Markup, ctx: MarkupRenderCtx, dimmed?: boolean, hideText?
           ) : (
             <rect x={p.x} y={p.y} width={w} height={h} rx={1.5} {...shapeProps} />
           )}
-          {!hideText && <BoxText m={m} boxX={p.x} boxW={w} firstBaseline={p.y + dy + m.fontSize * 1.1} color={textColor} />}
-          <ListMarkers m={m} boxX={p.x} boxW={w} firstBaseline={p.y + dy + m.fontSize * 1.1} color={textColor} />
+          {!hideText && <BoxText m={m} boxX={p.x} boxW={w} firstBaseline={firstBaseline} color={textColor} />}
+          <ListMarkers m={m} boxX={p.x} boxW={w} firstBaseline={firstBaseline} color={textColor} />
         </g>
       );
     }
@@ -1103,8 +1112,8 @@ function markupBody(m: Markup, ctx: MarkupRenderCtx, dimmed?: boolean, hideText?
             strokeDasharray={dash}
             rx={2}
           />
-          {!hideText && <BoxText m={m} boxX={boxTL.x} boxW={w} firstBaseline={boxTL.y + m.fontSize * 1.15} color={textColor} />}
-          <ListMarkers m={m} boxX={boxTL.x} boxW={w} firstBaseline={boxTL.y + m.fontSize * 1.15} color={textColor} />
+          {!hideText && <BoxText m={m} boxX={boxTL.x} boxW={w} firstBaseline={boxTL.y + boxFirstBaselineOffset(m)} color={textColor} />}
+          <ListMarkers m={m} boxX={boxTL.x} boxW={w} firstBaseline={boxTL.y + boxFirstBaselineOffset(m)} color={textColor} />
         </g>
       );
     }

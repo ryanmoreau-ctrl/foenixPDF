@@ -692,15 +692,53 @@ fn text_align_of(m: &Markup) -> &str {
     }
 }
 
+/// Explicit inner margin in PDF points, or `None` for legacy defaults —
+/// `explicitTextMargin` in core/textLayout.ts.
+fn explicit_text_margin(m: &Markup) -> Option<f64> {
+    m.text_margin.filter(|v| v.is_finite()).map(|v| v.max(0.0))
+}
+
+/// Total vertical padding (top + bottom) inside a text box or callout —
+/// `boxVerticalPad` in core/textLayout.ts.
+fn box_vertical_pad(m: &Markup) -> f64 {
+    if let Some(pad) = explicit_text_margin(m) {
+        return pad * 2.0;
+    }
+    if m.kind == "callout" { 8.0 } else { 6.0 }
+}
+
+/// Distance from the top of the box to the first line's baseline (before any
+/// shaped-box vertical centring `shape_text_dy`) — `boxFirstBaselineOffset`.
+fn box_first_baseline_offset(m: &Markup) -> f64 {
+    if let Some(pad) = explicit_text_margin(m) {
+        return pad + m.font_size * 0.95;
+    }
+    m.font_size * if m.kind == "callout" { 1.15 } else { 1.1 }
+}
+
+/// Usable text column width inside a text box or callout — `textColumnWidth`.
+fn text_column_width(m: &Markup, box_w: f64) -> f64 {
+    let pad = explicit_text_margin(m);
+    if box_shape(m).is_some() {
+        let span = shape_wrap_width(m, box_w);
+        let inset = pad.map_or(8.0, |p| p * 2.0);
+        return (span - inset).max(0.0);
+    }
+    if let Some(p) = pad {
+        return (box_w - p * 2.0).max(0.0);
+    }
+    (if m.kind == "callout" { box_w - 16.0 } else { box_w - 8.0 }).max(0.0)
+}
+
 /// The column the lines are set in — `textColumn`: the width they were
-/// wrapped to, 4pt in from the left, or centred across a shaped box.
+/// wrapped to, inset from the left by `textMargin` (4pt default), or centred
+/// across a shaped box.
 fn text_column(m: &Markup, box_x: f64, box_w: f64) -> (f64, f64) {
-    let wrap = if m.kind == "callout" { box_w - 8.0 } else { shape_wrap_width(m, box_w) };
-    let width = (wrap - 8.0).max(0.0);
+    let width = text_column_width(m, box_w);
     if box_shape(m).is_some() {
         (box_x + box_w / 2.0 - width / 2.0, width)
     } else {
-        (box_x + 4.0, width)
+        (box_x + explicit_text_margin(m).unwrap_or(4.0), width)
     }
 }
 
@@ -983,7 +1021,7 @@ fn shape_wrap_width(m: &Markup, w: f64) -> f64 {
 fn shape_text_dy(m: &Markup, box_w: f64, box_h: f64, line_count: usize) -> f64 {
     let Some(shape) = box_shape(m) else { return 0.0 };
     let (_, fy, _, fh) = shape_frame(shape, 0.0, 0.0, box_w, box_h);
-    let block = line_count as f64 * m.font_size * 1.25 + 6.0;
+    let block = line_count as f64 * m.font_size * 1.25 + box_vertical_pad(m);
     let room = (fh - block).max(0.0);
     let dy = if shape == "triangle" { fh * 2.0 / 3.0 - block / 2.0 } else { room / 2.0 };
     fy + dy.max(0.0).min(room)
@@ -1117,14 +1155,14 @@ fn box_layout(m: &Markup, fonts: &FontSet) -> Option<BoxLayout> {
         "textbox" => {
             let tl = m.points.first()?.clone();
             let w = m.width.unwrap_or(120.0);
-            let (lines, ends, segs) = text_paragraphs(m, fonts, shape_wrap_width(m, w));
+            let (lines, ends, segs) = text_paragraphs(m, fonts, text_column_width(m, w) + 8.0);
             // at least as tall as its lines, as MarkupSvg draws it
-            let h = m.height.unwrap_or(0.0).max(lines.len() as f64 * fs * 1.25 + 6.0);
+            let h = m.height.unwrap_or(0.0).max(lines.len() as f64 * fs * 1.25 + box_vertical_pad(m));
             Some(BoxLayout {
                 markers: line_markers(m, &ends),
                 gutters: line_gutters(m, &ends),
                 placed: place_lines(&segs, &ends, align, &line_columns(m, tl.x, w, &ends), &measure),
-                first_baseline: tl.y + shape_text_dy(m, w, h, lines.len()) + fs * 1.1,
+                first_baseline: tl.y + shape_text_dy(m, w, h, lines.len()) + box_first_baseline_offset(m),
                 leading: fs * 1.25,
                 tl,
                 w,
@@ -1139,8 +1177,8 @@ fn box_layout(m: &Markup, fonts: &FontSet) -> Option<BoxLayout> {
             }
             let tl = m.points.last()?.clone();
             let w = m.width.unwrap_or(120.0);
-            let (lines, ends, segs) = text_paragraphs(m, fonts, w - 8.0);
-            let h = m.height.unwrap_or(40.0).max(lines.len() as f64 * fs * 1.25 + 8.0);
+            let (lines, ends, segs) = text_paragraphs(m, fonts, text_column_width(m, w) + 8.0);
+            let h = m.height.unwrap_or(40.0).max(lines.len() as f64 * fs * 1.25 + box_vertical_pad(m));
             // the primary leader is every point but the last (tip, then knees);
             // the extras are their own polylines, tip first
             let mut legs: Vec<Vec<Pt>> = vec![m.points[..m.points.len() - 1].to_vec()];
@@ -1167,7 +1205,7 @@ fn box_layout(m: &Markup, fonts: &FontSet) -> Option<BoxLayout> {
                 markers: line_markers(m, &ends),
                 gutters: line_gutters(m, &ends),
                 placed: place_lines(&segs, &ends, align, &line_columns(m, tl.x, w, &ends), &measure),
-                first_baseline: tl.y + fs * 1.15,
+                first_baseline: tl.y + box_first_baseline_offset(m),
                 leading: fs * 1.25,
                 tl,
                 w,
@@ -2365,11 +2403,21 @@ fn paint_markup(
                     let txt = m.text.as_deref().unwrap_or("");
                     if !txt.is_empty() {
                         let face = fonts.face(m);
-                        let lines = wrap_text(txt, cb.w - 4.0, m.font_size, &face);
+                        let pad = explicit_text_margin(m);
+                        let wrap_w = match pad {
+                            Some(p) => (cb.w - p * 2.0).max(0.0) + 8.0,
+                            None => cb.w - 4.0,
+                        };
+                        let left_x = cb.x + pad.unwrap_or(4.0);
+                        let first_off = match pad {
+                            Some(p) => p + m.font_size * 0.95,
+                            None => m.font_size * 1.15,
+                        };
+                        let lines = wrap_text(txt, wrap_w, m.font_size, &face);
                         let ink = text_color_of(m);
                         for (i, ln) in lines.iter().enumerate() {
-                            let base = cb.y + m.font_size * 1.15 + i as f64 * m.font_size * 1.25;
-                            p.text(&face, m.font_size, cb.x + 4.0, -base, ln, ink);
+                            let base = cb.y + first_off + i as f64 * m.font_size * 1.25;
+                            p.text(&face, m.font_size, left_x, -base, ln, ink);
                         }
                     }
                     p.restore_state();

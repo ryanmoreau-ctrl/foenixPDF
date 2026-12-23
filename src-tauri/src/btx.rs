@@ -1245,6 +1245,9 @@ fn markup_to_appearance_json(m: &Markup) -> Value {
     if let Some(cb) = m.callout_boxed {
         a["calloutBoxed"] = json!(cb);
     }
+    if let Some(tm) = m.text_margin {
+        a["textMargin"] = json!(tm);
+    }
     if let Some(ref bs) = m.box_shape {
         a["boxShape"] = json!(bs);
     }
@@ -1621,6 +1624,9 @@ pub fn parse_btx_xml(xml: &str, fallback_name: &str) -> Result<Value, String> {
             }
             if let Some(cb) = m.callout_boxed {
                 defaults["calloutBoxed"] = json!(cb);
+            }
+            if let Some(tm) = m.text_margin {
+                defaults["textMargin"] = json!(tm);
             }
             if let Some(ref bs) = m.box_shape {
                 defaults["boxShape"] = json!(bs);

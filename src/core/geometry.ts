@@ -1,6 +1,6 @@
 import type { Markup, Point } from "../types";
 // textLayout reaches back here through measure; only functions cross, so the cycle is safe
-import { boxLines, calloutBox, calloutLeaderEnds } from "./textLayout";
+import { boxLines, boxMinHeight, calloutBox, calloutLeaderEnds } from "./textLayout";
 import { flagBoxSize } from "./flags";
 
 export const dist = (a: Point, b: Point) => Math.hypot(b.x - a.x, b.y - a.y);
@@ -63,12 +63,12 @@ export function rawMarkupBBox(m: Markup): BBox {
     bb = { minX: m.points[0].x, minY: m.points[0].y, maxX: m.points[0].x + w, maxY: m.points[0].y + h };
   }
   if ((m.type === "textbox" || m.type === "image" || m.type === "snapshot" || m.type === "stamp" || m.type === "note" || m.type === "file-attachment" || m.type === "legend") && m.width && m.height) {
-    const h = m.type === "textbox" ? Math.max(m.height, boxLines(m).length * m.fontSize * 1.25 + 6) : m.height;
+    const h = m.type === "textbox" ? Math.max(m.height, boxMinHeight(m, boxLines(m).length)) : m.height;
     bb = { minX: m.points[0].x, minY: m.points[0].y, maxX: m.points[0].x + m.width, maxY: m.points[0].y + h };
   }
   if (m.type === "callout" && m.width && m.height && m.points.length >= 2) {
-    const tl = m.points[m.points.length - 1];
-    bb = pointsBBox([...m.points, ...(m.leaders ?? []).flat(), { x: tl.x + m.width, y: tl.y + m.height }]);
+    const cb = calloutBox(m);
+    bb = pointsBBox([...m.points, ...(m.leaders ?? []).flat(), { x: cb.maxX, y: cb.maxY }]);
   }
   if (m.type === "cloudplus" && m.calloutBox) {
     const cb = m.calloutBox;

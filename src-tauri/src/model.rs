@@ -112,6 +112,11 @@ pub struct Markup {
     /// callout's, which had it first; a text box reads the same field rather
     /// than adding a second one meaning the same thing.
     pub callout_boxed: Option<bool>,
+    /// Text box / callout: inner margin (padding) in PDF points between the box
+    /// border and the text on all four sides (`textMargin` in src/types.ts).
+    /// Absent keeps the built-in default inset so older files stay identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_margin: Option<f64>,
     /// Text box: its outline — `rect` (or absent), `circle`, `hexagon`,
     /// `triangle`. `boxShape` in src/types.ts; laid out by `annotate::box_layout`.
     pub box_shape: Option<String>,
@@ -362,6 +367,7 @@ impl Default for Markup {
             line_end: None,
             ending_fill: None,
             callout_boxed: None,
+            text_margin: None,
             box_shape: None,
             text_align: None,
             underline: None,

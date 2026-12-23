@@ -168,20 +168,23 @@ export function pasteTextMarkup(text: string, at?: { page: number; point: Point 
   const fs = d.fontSize;
   const face = [fs, d.fontFamily, d.bold, d.italic] as const;
   const maxWidth = Math.max(MIN_WIDTH, pw * MAX_WIDTH_FRAC);
+  const margin = typeof d.textMargin === "number" && Number.isFinite(d.textMargin) ? Math.max(0, d.textMargin) : undefined;
+  const hInset = margin !== undefined ? margin * 2 : 8;
+  const vPad = margin !== undefined ? margin * 2 : BOX_PAD;
 
   // Start at the width the text wants, then widen to the limit if that leaves
   // the box taller than the sheet — a long paragraph reads better in a wide box
   // than in a tall thin one, but a short line should not be stretched to fit.
-  const natural = longestLineWidth(body, ...face) + 8;
+  const natural = longestLineWidth(body, ...face) + hInset;
   let w = Math.min(Math.max(natural, MIN_WIDTH), maxWidth);
-  let lines = wrapText(body, w, ...face);
+  let lines = wrapText(body, Math.max(8, w - hInset + 8), ...face);
   const maxHeight = ph * 0.95;
-  if (lines.length * fs * LINE_ADVANCE + BOX_PAD > maxHeight && w < maxWidth) {
+  if (lines.length * fs * LINE_ADVANCE + vPad > maxHeight && w < maxWidth) {
     w = maxWidth;
-    lines = wrapText(body, w, ...face);
+    lines = wrapText(body, Math.max(8, w - hInset + 8), ...face);
   }
 
-  const wanted = lines.length * fs * LINE_ADVANCE + BOX_PAD;
+  const wanted = lines.length * fs * LINE_ADVANCE + vPad;
   const h = Math.min(wanted, maxHeight);
   const clipped = h < wanted;
 

@@ -4049,6 +4049,53 @@ mod tests {
         assert_eq!(read.markups[0].callout_boxed, None);
     }
 
+    /// Text box and callout `textMargin` insets the text from all four box edges
+    /// in the appearance stream and round-trips cleanly through XMP save/reload.
+    #[test]
+    fn text_box_margin_insets_appearance_and_roundtrips() {
+        let mk = |id: &str, margin: Option<f64>| Markup {
+            id: id.into(),
+            kind: "textbox".into(),
+            points: vec![Pt { x: 100.0, y: 100.0 }],
+            text: Some("Margin".into()),
+            width: Some(120.0),
+            height: Some(20.0),
+            font_size: 12.0,
+            text_margin: margin,
+            ..Default::default()
+        };
+        let (doc, annots) = save_and_read(vec![mk("def", None), mk("zero", Some(0.0)), mk("wide", Some(18.0))]);
+        let td_of = |id: &str| -> (f64, f64) {
+            let ap = appearance(&doc, annot_named(&annots, id));
+            let tokens: Vec<&str> = ap.split_whitespace().collect();
+            let pos = tokens.iter().position(|t| *t == "Td").expect("Td operator");
+            (tokens[pos - 2].parse().unwrap(), tokens[pos - 1].parse().unwrap())
+        };
+        let (dx, dy) = td_of("def");
+        let (zx, zy) = td_of("zero");
+        let (wx, wy) = td_of("wide");
+        // Default keeps legacy 4pt left inset; 0pt sits flush at box.x (100); 18pt sits at 118.
+        assert!((dx - 104.0).abs() < 0.05, "default left inset should stay 4pt, got {dx}");
+        assert!((zx - 100.0).abs() < 0.05, "0pt margin should sit flush at 100, got {zx}");
+        assert!((wx - 118.0).abs() < 0.05, "18pt margin should sit at 118, got {wx}");
+        // Vertical baseline in view_cm (y-up = -view_y): 18pt margin sits 18pt lower than 0pt margin.
+        assert!(((zy - wy) - 18.0).abs() < 0.05, "18pt margin baseline should shift down 18pt from 0pt: zy={zy}, wy={wy}");
+        assert!(dy < zy, "default baseline sits below 0pt margin baseline");
+
+        // Box rect grows to hold 2 * 18 = 36pt vertical padding + 15pt line height = 51pt.
+        let wide_ap = appearance(&doc, annot_named(&annots, "wide"));
+        assert!(wide_ap.contains("120 51 re"), "box height should grow to hold 18pt top+bottom margin:\n{wide_ap}");
+
+        // Round-trip via XMP preserves `textMargin`.
+        let payload = SavePayload { markups: vec![mk("wide", Some(18.0))], ..Default::default() };
+        let out = std::env::temp_dir().join(format!("foenix-textmargin-{}.pdf", std::process::id()));
+        apply_payload_and_save(Document::load_mem(&make_pdf(1)).unwrap(), out.to_str().unwrap(), &payload, false).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        let _ = std::fs::remove_file(&out);
+        let read = extract_foenix_data(None, Some(bytes)).unwrap().unwrap();
+        assert_eq!(read.markups[0].text_margin, Some(18.0));
+    }
+
     /// The top-level outline items of a document: (title bytes, marked as ours).
     fn outline_items(doc: &Document) -> Vec<(Vec<u8>, bool)> {
         let root = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();

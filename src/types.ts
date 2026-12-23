@@ -600,6 +600,14 @@ export interface Markup {
    */
   calloutBoxed?: boolean;
   /**
+   * Text box / callout: inner margin (padding) in PDF points between the box
+   * border and the text on all four sides (like CSS padding). Absent keeps the
+   * built-in default inset (4pt horizontal, 3pt/4pt vertical) so older files
+   * stay bit-for-bit identical. Read through `core/textLayout.ts` and mirrored
+   * by `annotate.rs`.
+   */
+  textMargin?: number;
+  /**
    * Text box: the outline its text sits in — absent is the ordinary rectangle.
    * The shape is inscribed in the box, the text is centred in it and wrapped
    * narrower to stay inside (`core/textLayout.ts` `shapeLayout`, mirrored by
@@ -862,6 +870,7 @@ export interface Appearance {
   lineEnd?: LineEnding;
   endingFill?: string;
   calloutBoxed?: boolean;
+  textMargin?: number;
   boxShape?: BoxShape;
   leaderWidth?: number;
   textAlign?: TextAlign;

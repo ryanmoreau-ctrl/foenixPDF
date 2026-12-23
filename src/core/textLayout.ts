@@ -260,15 +260,64 @@ export function lineMarkers(m: Markup, para: number[]): (string | null)[] {
   return para.map((p, i) => (i === 0 || para[i - 1] !== p ? mk[p] ?? null : null));
 }
 
-/** `wrapWidthFor` before a list's gutter comes off it. */
+/** Built-in default inner margin shown in Properties when `textMargin` is unset (pt). */
+export const DEFAULT_TEXT_MARGIN = 4;
+
+/** Normalized explicit text margin in PDF points, or `undefined` for legacy defaults. */
+export function explicitTextMargin(m: Pick<Markup, "textMargin">): number | undefined {
+  return typeof m.textMargin === "number" && Number.isFinite(m.textMargin)
+    ? Math.max(0, m.textMargin)
+    : undefined;
+}
+
+/**
+ * Total vertical padding (top + bottom) inside a text box or callout, in pt.
+ * Matches annotate.rs `box_vertical_pad`.
+ */
+export function boxVerticalPad(m: Markup): number {
+  const pad = explicitTextMargin(m);
+  if (pad !== undefined) return pad * 2;
+  return m.type === "callout" ? 8 : 6;
+}
+
+/**
+ * Distance from the top edge of a text box or callout to its first line's
+ * baseline (before any shaped-box vertical centring `shapeTextDy`), in pt.
+ * Matches annotate.rs `box_first_baseline_offset`.
+ */
+export function boxFirstBaselineOffset(m: Markup): number {
+  const pad = explicitTextMargin(m);
+  if (pad !== undefined) return pad + m.fontSize * 0.95;
+  return m.fontSize * (m.type === "callout" ? 1.15 : 1.1);
+}
+
+/** Minimum box height needed for `lineCount` lines plus top/bottom margin. */
+export function boxMinHeight(m: Markup, lineCount: number): number {
+  return lineCount * m.fontSize * 1.25 + boxVerticalPad(m);
+}
+
+/**
+ * Usable text column width inside a text box or callout, in pt (the width lines
+ * wrap to and align across). Matches annotate.rs `text_column_width`.
+ */
+export function textColumnWidth(m: Markup, boxW?: number): number {
+  const w = boxW ?? m.width ?? 120;
+  const pad = explicitTextMargin(m);
+  if (isShapedBox(m)) {
+    // the shape's own width: a box an older version stretched draws its shape
+    // at the size that fits, not across the whole box
+    const a = shapeAspect(m.boxShape)!;
+    const span = shapeFrame(m.boxShape, 0, 0, w, m.height ?? w * a).w * shapeWidthFactor(m);
+    const inset = pad !== undefined ? pad * 2 : 8;
+    return Math.max(0, span - inset);
+  }
+  if (pad !== undefined) return Math.max(0, w - pad * 2);
+  return Math.max(0, m.type === "callout" ? w - 16 : w - 8);
+}
+
+/** `wrapWidthFor` before a list's gutter comes off it (`wrapText` subtracts 8pt). */
 function boxWrapWidth(m: Markup): number {
-  const w = m.width ?? 120;
-  if (m.type === "callout") return w - 8;
-  if (!isShapedBox(m)) return w;
-  // the shape's own width: a box an older version stretched draws its shape
-  // at the size that fits, not across the whole box
-  const a = shapeAspect(m.boxShape)!;
-  return shapeFrame(m.boxShape, 0, 0, w, m.height ?? w * a).w * shapeWidthFactor(m);
+  return textColumnWidth(m) + 8;
 }
 
 /**
@@ -338,7 +387,7 @@ export function fitShapeSize(shape: string | undefined, w: number, h: number, by
 export function shapeTextDy(m: Markup, boxW: number, boxH: number, lineCount: number): number {
   if (!isShapedBox(m)) return 0;
   const f = shapeFrame(m.boxShape, 0, 0, boxW, boxH);
-  const block = lineCount * m.fontSize * 1.25 + 6;
+  const block = boxMinHeight(m, lineCount);
   const room = Math.max(0, f.h - block);
   const dy = m.boxShape === "triangle" ? f.h * (2 / 3) - block / 2 : room / 2;
   return f.y + Math.min(Math.max(0, dy), room);
@@ -587,9 +636,10 @@ export function textAlignOf(m: Markup): TextAlign {
  * drawn. annotate.rs `text_column`.
  */
 export function textColumn(m: Markup, boxX: number, boxW: number): { left: number; width: number } {
-  const width = Math.max(0, wrapWidthFor(m) - 8);
+  const width = textColumnWidth(m, boxW);
   if (isShapedBox(m)) return { left: boxX + boxW / 2 - width / 2, width };
-  return { left: boxX + 4, width };
+  const pad = explicitTextMargin(m);
+  return { left: boxX + (pad !== undefined ? pad : 4), width };
 }
 
 /** Each line's column: the box's, less its paragraph's list gutter on the left. */
@@ -724,7 +774,7 @@ export function withLayout(markups: Markup[], cals: Calibration[], prefs: Prefer
  */
 export function calloutBox(m: Markup): { minX: number; minY: number; maxX: number; maxY: number } {
   const tl = m.points[m.points.length - 1];
-  const h = Math.max(m.height ?? 40, boxLines(m).length * m.fontSize * 1.25 + 8);
+  const h = Math.max(m.height ?? 40, boxMinHeight(m, boxLines(m).length));
   return { minX: tl.x, minY: tl.y, maxX: tl.x + (m.width ?? 120), maxY: tl.y + h };
 }
 
@@ -754,9 +804,10 @@ export function calloutLeaderEnds(m: Markup, tip: Point): { anchor: Point; knee:
 export function fittedBoxSize(m: Markup): { width: number; height: number } | null {
   if (!TEXT_BOX_TYPES.has(m.type)) return null;
   const measure = segMeasure(m);
-  // wrapText breaks 8pt short of what it is given, and a callout is given 8pt
-  // less than its box; the half point stops a line that fits exactly re-wrapping
-  const inset = m.type === "callout" ? 16 : 8;
+  // Horizontal total inset matching `textColumnWidth`; the half point stops a
+  // line that fits exactly from re-wrapping.
+  const pad = explicitTextMargin(m);
+  const inset = pad !== undefined ? pad * 2 : m.type === "callout" ? 16 : 8;
   // a shaped box wraps to a fraction of its width, so it must be that much wider
   const k = shapeWidthFactor(m);
   // a list line needs its gutter too
@@ -777,8 +828,7 @@ export function fittedBoxSize(m: Markup): { width: number; height: number } | nu
     lines = next;
     width = widthFor(nextLaid);
   }
-  const fs = m.fontSize;
-  let height = m.type === "callout" ? lines.length * fs * 1.25 + 8 : lines.length * fs * 1.25 + 6;
+  let height = boxMinHeight(m, lines.length);
   // a shape has to be taller than its text to hold it: a circle and a hexagon
   // by about as much as they are wider, a triangle twice over (its text sits
   // two-thirds down, where it is only that wide)

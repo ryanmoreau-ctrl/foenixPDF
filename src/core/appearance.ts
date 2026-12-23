@@ -35,6 +35,7 @@ export function appearanceOf(src: Markup | ToolDefaults): Appearance {
     lineEnd: src.lineEnd,
     endingFill: src.endingFill,
     calloutBoxed: src.calloutBoxed,
+    textMargin: src.textMargin,
     boxShape: src.boxShape,
     leaderWidth: src.leaderWidth,
     textAlign: src.textAlign,

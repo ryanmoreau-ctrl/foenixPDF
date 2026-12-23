@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { boxLines, calloutBox, calloutLeaderEnds, cssBaselineInLine, cssFontFamily, isShapedBox, runsWithout, shapeAspect, shapeFrame, shapePolygon, shapeTextDy, boxStyle, paragraphIndents, paragraphLists, paragraphSegs, runsFromParagraphs, textAlignOf, textColorOf, textColumn, validRuns } from "../core/textLayout";
+import { boxFirstBaselineOffset, boxLines, boxMinHeight, boxVerticalPad, calloutBox, calloutLeaderEnds, cssBaselineInLine, cssFontFamily, isShapedBox, runsWithout, shapeAspect, shapeFrame, shapePolygon, shapeTextDy, boxStyle, paragraphIndents, paragraphLists, paragraphSegs, runsFromParagraphs, textAlignOf, textColorOf, textColumn, validRuns } from "../core/textLayout";
 import { docRegistry, useDocStore, type OpenDoc } from "../store/docStore";
 import { toolProps, useAppStore } from "../store/appStore";
 import { getLinkBoxes, type LinkBox } from "../core/pdfjs";
@@ -1848,10 +1848,10 @@ function PageViewImpl({
       left = m.points[0].x;
       top = m.points[0].y;
       w = m.width ?? 120;
-      h = Math.max(m.height ?? 0, lines.length * fs * 1.25 + 6);
+      h = Math.max(m.height ?? 0, boxMinHeight(m, lines.length));
     }
     const lineH = fs * 1.25;
-    const firstBaseline = fs * (m.type === "callout" ? 1.15 : 1.1);
+    const firstBaseline = boxFirstBaselineOffset(m);
     const padTop = Math.max(0, firstBaseline - cssBaselineInLine(fs, m.fontFamily, m.bold, m.italic, lineH)) + shapeTextDy(m, w, h, lines.length);
     // A shaped box's wrap width is centred across it; the lines sit in it by
     // the markup's alignment, as MarkupSvg sets them (`textColumn`).
@@ -1912,8 +1912,9 @@ function PageViewImpl({
       if (m.type === "textbox") {
         // grown by the lines it now shows, wrapped — counting paragraphs left a
         // long one hanging out under the box's handles
-        const shown = boxLines({ ...m, ...patch }).length;
-        patch.height = Math.max(m.height ?? 0, (shown + 1) * m.fontSize * 1.3 + 8);
+        const merged = { ...m, ...patch };
+        const shown = boxLines(merged).length;
+        patch.height = Math.max(m.height ?? 0, (shown + 1) * m.fontSize * 1.3 + boxVerticalPad(merged) + 2);
       }
       store.updateMarkup(doc.id, m.id, patch);
     }
@@ -5843,7 +5844,7 @@ function DraftFallbackGuide({ m, scale, dark = false }: { m: Markup; scale: numb
     const p = m.points[0];
     if (!p) return null;
     const w = m.width ?? 120;
-    const h = Math.max(m.height ?? 0, boxLines(m).length * m.fontSize * 1.25 + 6);
+    const h = Math.max(m.height ?? 0, boxMinHeight(m, boxLines(m).length));
     const poly = shapePolygon(m.boxShape, p.x, p.y, w, h);
     const frame = shapeFrame(m.boxShape, p.x, p.y, w, h);
     if (m.boxShape === "circle") return <circle cx={frame.x + frame.w / 2} cy={frame.y + frame.h / 2} r={frame.w / 2} {...guide} />;
