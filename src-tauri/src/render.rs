@@ -79,11 +79,15 @@ use image::imageops::FilterType;
 use image::ImageFormat;
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
-use pdfium_render::prelude::{Pdfium, PdfiumLibraryBindings, FPDF_DOCUMENT, FPDF_PAGE, FS_MATRIX, FS_RECTF, FS_SIZEF};
+use pdfium_render::prelude::{
+    Pdfium, PdfiumLibraryBindings, FPDF_BITMAP, FPDF_DOCUMENT, FPDF_FORMFILLINFO, FPDF_FORMHANDLE,
+    FPDF_PAGE, FS_MATRIX, FS_RECTF, FS_SIZEF,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -1082,8 +1086,84 @@ enum PdfBacking {
     File(LazyFileBacking),
 }
 
+/// Owns PDFium's `FPDF_FORMHANDLE` and its pinned `FPDF_FORMFILLINFO` struct.
+///
+/// PDFium skips rendering `/Widget` form fields (especially on PDFs with
+/// `/NeedAppearances true` or missing `/AP` streams) during
+/// `FPDF_RenderPageBitmapWithMatrix` unless `FPDF_FFLDraw` is called with an
+/// active form-fill environment. Initialised only when `FPDF_GetFormType != 0`,
+/// so non-form CAD/drawing PDFs pay zero overhead.
+pub(crate) struct PdfFormEnv {
+    handle: FPDF_FORMHANDLE,
+    _info: Pin<Box<FPDF_FORMFILLINFO>>,
+}
+
+impl PdfFormEnv {
+    pub(crate) fn new(lib: &dyn PdfiumLibraryBindings, doc: FPDF_DOCUMENT) -> Option<Self> {
+        let form_type = unsafe { lib.FPDF_GetFormType(doc) };
+        if form_type == 0 {
+            return None;
+        }
+        let mut info: Pin<Box<FPDF_FORMFILLINFO>> = Box::pin(unsafe { std::mem::zeroed() });
+        info.version = 1;
+        let handle = unsafe { lib.FPDFDOC_InitFormFillEnvironment(doc, &mut *info) };
+        if handle.is_null() {
+            return None;
+        }
+        Some(Self { handle, _info: info })
+    }
+
+    pub(crate) fn on_after_load_page(&self, lib: &dyn PdfiumLibraryBindings, page: FPDF_PAGE) {
+        unsafe { lib.FORM_OnAfterLoadPage(page, self.handle) };
+    }
+
+    pub(crate) fn on_before_close_page(&self, lib: &dyn PdfiumLibraryBindings, page: FPDF_PAGE) {
+        unsafe { lib.FORM_OnBeforeClosePage(page, self.handle) };
+    }
+
+    pub(crate) fn draw(
+        &self,
+        lib: &dyn PdfiumLibraryBindings,
+        bmp: FPDF_BITMAP,
+        page: FPDF_PAGE,
+        scale: f32,
+        x: f32,
+        y: f32,
+    ) {
+        unsafe {
+            let pw = lib.FPDF_GetPageWidthF(page);
+            let ph = lib.FPDF_GetPageHeightF(page);
+            if !(pw > 0.0 && ph > 0.0 && scale.is_finite() && scale > 0.0) {
+                return;
+            }
+            let start_x = (-x).round().clamp(i32::MIN as f32 / 2.0, i32::MAX as f32 / 2.0) as i32;
+            let start_y = (-y).round().clamp(i32::MIN as f32 / 2.0, i32::MAX as f32 / 2.0) as i32;
+            let size_x = (pw * scale).round().clamp(1.0, i32::MAX as f32 / 2.0) as i32;
+            let size_y = (ph * scale).round().clamp(1.0, i32::MAX as f32 / 2.0) as i32;
+            lib.FPDF_FFLDraw(
+                self.handle,
+                bmp,
+                page,
+                start_x,
+                start_y,
+                size_x,
+                size_y,
+                0,
+                FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER,
+            );
+        }
+    }
+
+    pub(crate) fn close(self, lib: &dyn PdfiumLibraryBindings) {
+        unsafe { lib.FPDFDOC_ExitFormFillEnvironment(self.handle) };
+        drop(self._info);
+    }
+}
+
 struct PdfHandle {
     handle: FPDF_DOCUMENT,
+    /// Optional AcroForm/XFA form-fill environment (closed strictly before `handle`).
+    form: Option<PdfFormEnv>,
     /// Backing storage kept alive strictly until AFTER `FPDF_CloseDocument`.
     backing: PdfBacking,
     /// Most recently used last.
@@ -1101,14 +1181,16 @@ impl PdfHandle {
             let code = unsafe { lib.FPDF_GetLastError() } as u64;
             return Err((code, format!("PDFium could not open the document (error {code})")));
         }
+        let form = PdfFormEnv::new(lib, handle);
         let count = unsafe { lib.FPDF_GetPageCount(handle) }.max(0) as u32;
-        Ok((Self { handle, backing: PdfBacking::Mem(bytes), pages: Vec::new() }, count))
+        Ok((Self { handle, form, backing: PdfBacking::Mem(bytes), pages: Vec::new() }, count))
     }
 
     fn open_file_lazy(lib: &dyn PdfiumLibraryBindings, path: &Path) -> Result<(Self, u32, usize), (u64, String)> {
         let (handle, backing, byte_len) = open_lazy_file_doc(lib, path)?;
+        let form = PdfFormEnv::new(lib, handle);
         let count = unsafe { lib.FPDF_GetPageCount(handle) }.max(0) as u32;
-        Ok((Self { handle, backing: PdfBacking::File(backing), pages: Vec::new() }, count, byte_len))
+        Ok((Self { handle, form, backing: PdfBacking::File(backing), pages: Vec::new() }, count, byte_len))
     }
 
     fn mem_bytes(&self) -> Option<Arc<Vec<u8>>> {
@@ -1121,7 +1203,13 @@ impl PdfHandle {
     fn close(self, lib: &dyn PdfiumLibraryBindings) {
         unsafe {
             for (_, p) in self.pages {
+                if let Some(ref form) = self.form {
+                    form.on_before_close_page(lib, p);
+                }
                 lib.FPDF_ClosePage(p);
+            }
+            if let Some(form) = self.form {
+                form.close(lib);
             }
             lib.FPDF_CloseDocument(self.handle);
         }
@@ -1139,9 +1227,15 @@ impl PdfHandle {
         if p.is_null() {
             return Err(format!("PDFium could not load page {}", index + 1));
         }
+        if let Some(ref form) = self.form {
+            form.on_after_load_page(lib, p);
+        }
         self.pages.push((index, p));
         while self.pages.len() > PAGES_PER_DOC {
             let (_, old) = self.pages.remove(0);
+            if let Some(ref form) = self.form {
+                form.on_before_close_page(lib, old);
+            }
             unsafe { lib.FPDF_ClosePage(old) };
         }
         Ok(p)
@@ -1867,6 +1961,9 @@ fn render(
         // REVERSE_BYTE_ORDER makes the output RGBA, which is what `ImageData`
         // takes, so the frontend does not swizzle 16MB per tile
         lib.FPDF_RenderPageBitmapWithMatrix(bmp, p, &m, &clip, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER);
+        if let Some(ref form) = doc.form {
+            form.draw(lib, bmp, p, scale, x, y);
+        }
         lib.FPDFBitmap_Destroy(bmp);
     }
     Ok(buf)

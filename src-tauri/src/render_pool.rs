@@ -13,6 +13,7 @@
 //! binary or restricted sandbox), the pool degrades cleanly to the primary
 //! in-process thread.
 
+use crate::render::PdfFormEnv;
 use memmap2::MmapMut;
 use pdfium_render::prelude::{
     Pdfium, PdfiumLibraryBindings, FPDF_DOCUMENT, FPDF_FILEACCESS, FPDF_PAGE, FS_MATRIX, FS_RECTF,
@@ -239,6 +240,7 @@ enum WorkerBacking {
 
 struct WorkerHandle {
     handle: FPDF_DOCUMENT,
+    form: Option<PdfFormEnv>,
     _backing: WorkerBacking,
     pages: Vec<(i32, FPDF_PAGE)>,
 }
@@ -250,8 +252,10 @@ impl WorkerHandle {
             let code = unsafe { lib.FPDF_GetLastError() };
             return Err(format!("worker PDFium open failed ({code})"));
         }
+        let form = PdfFormEnv::new(lib, handle);
         Ok(Self {
             handle,
+            form,
             _backing: WorkerBacking::Mem(bytes),
             pages: Vec::new(),
         })
@@ -259,8 +263,10 @@ impl WorkerHandle {
 
     fn open_path(lib: &dyn PdfiumLibraryBindings, path: &str) -> Result<Self, String> {
         let (handle, backing, _) = open_lazy_file_doc(lib, Path::new(path)).map_err(|(_, m)| m)?;
+        let form = PdfFormEnv::new(lib, handle);
         Ok(Self {
             handle,
+            form,
             _backing: WorkerBacking::File(backing),
             pages: Vec::new(),
         })
@@ -276,8 +282,14 @@ impl WorkerHandle {
         if p.is_null() {
             return Err(format!("worker PDFium could not load page {index}"));
         }
+        if let Some(ref form) = self.form {
+            form.on_after_load_page(lib, p);
+        }
         if self.pages.len() >= PAGES_PER_DOC {
             let (_, old) = self.pages.remove(0);
+            if let Some(ref form) = self.form {
+                form.on_before_close_page(lib, old);
+            }
             unsafe { lib.FPDF_ClosePage(old) };
         }
         self.pages.push((index, p));
@@ -287,7 +299,13 @@ impl WorkerHandle {
     fn close(self, lib: &dyn PdfiumLibraryBindings) {
         unsafe {
             for (_, p) in self.pages {
+                if let Some(ref form) = self.form {
+                    form.on_before_close_page(lib, p);
+                }
                 lib.FPDF_ClosePage(p);
+            }
+            if let Some(form) = self.form {
+                form.close(lib);
             }
             lib.FPDF_CloseDocument(self.handle);
         }
@@ -465,6 +483,9 @@ pub fn worker_loop<R: Read, W: Write>(
                                             &clip,
                                             FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER,
                                         );
+                                        if let Some(ref form) = h.form {
+                                            form.draw(lib, bmp, p, scale, rx, ry);
+                                        }
                                         lib.FPDFBitmap_Destroy(bmp);
                                         Ok(None)
                                     }
@@ -492,6 +513,9 @@ pub fn worker_loop<R: Read, W: Write>(
                                             &clip,
                                             FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER,
                                         );
+                                        if let Some(ref form) = h.form {
+                                            form.draw(lib, bmp, p, scale, rx, ry);
+                                        }
                                         lib.FPDFBitmap_Destroy(bmp);
                                         Ok(())
                                     }

@@ -573,7 +573,9 @@ fn interactive_acroforms_author_read_fill_and_save_roundtrip() {
             required: Some(true),
             multiline: Some(false),
             font_size: Some(12.0),
+            text_align: None,
             is_new: Some(true),
+            modified: None,
         },
         PdfFormField {
             id: "f2".into(),
@@ -589,7 +591,9 @@ fn interactive_acroforms_author_read_fill_and_save_roundtrip() {
             required: None,
             multiline: None,
             font_size: None,
+            text_align: None,
             is_new: Some(true),
+            modified: None,
         },
         PdfFormField {
             id: "f3".into(),
@@ -605,7 +609,9 @@ fn interactive_acroforms_author_read_fill_and_save_roundtrip() {
             required: None,
             multiline: None,
             font_size: Some(11.0),
+            text_align: None,
             is_new: Some(true),
+            modified: None,
         },
     ];
     apply_form_fields_to_doc(&mut doc, &fields).expect("author fields");
@@ -1375,7 +1381,7 @@ fn regression_forms_checkbox_ap_subdict_radio_parent_and_no_dup_resave() {
     fields.push(PdfFormField {
         id: "authored-cb-1".into(), name: "Approved".into(), kind: "checkbox".into(), page: 0,
         rect: RectBox { x: 100.0, y: 100.0, w: 16.0, h: 16.0 }, value: "Yes".into(), checked: Some(true),
-        options: None, export_value: Some("Yes".into()), read_only: None, required: None, multiline: None, font_size: Some(11.0), is_new: Some(true),
+        options: None, export_value: Some("Yes".into()), read_only: None, required: None, multiline: None, font_size: Some(11.0), text_align: None, is_new: Some(true), modified: None,
     });
 
     // Save TWICE with the same authored field id -> must NOT duplicate!
@@ -3480,4 +3486,144 @@ fn regression_btx_empty_c_callout_leaders_cr_newlines_hatches_bm_unique_ids_and_
     // Round-trip yard scale via serialize_btx_xml
     let exported = serialize_btx_xml(&set_a);
     assert!(exported.contains("<BaselineScale>1 in = 10 yd</BaselineScale>"));
+}
+
+#[test]
+fn forms_da_parsing_unmodified_preservation_multiline_wrap_and_pdfium_ffl_render() {
+    use crate::forms::parse_da_font_size;
+    use crate::render;
+
+    // 1. Real PDF /DA font-size parsing (including auto-fit 0 Tf)
+    assert_eq!(parse_da_font_size("0 g /Helv 10 Tf"), Some(10.0));
+    assert_eq!(parse_da_font_size("/Calibri 8.5 Tf 0 g"), Some(8.5));
+    assert_eq!(parse_da_font_size("/Helv 0 Tf 0 g "), Some(0.0));
+    assert_eq!(parse_da_font_size("0 0 0 rg"), None);
+
+    // 2. Build a PDF with /NeedAppearances true, a single-line widget with /DA 8.5 Tf & /Q 2,
+    //    and a multiline widget — matching real Adobe/Word PS4 forms.
+    let raw = blank_pdf(400.0, 300.0, 1);
+    let mut doc = load_pdf_mem(&raw).unwrap();
+    let pid = *doc.get_pages().get(&1).unwrap();
+
+    let helv_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let sentinel_ap_bytes = b"/Tx BMC q 1 1 198 18 re W n BT 0 g 2 5 Td /Helv 8.5 Tf (HELLO FORM) Tj ET Q EMC".to_vec();
+    let ap1_id = doc.add_object(Object::Stream(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 200.into(), 20.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "Helv" => helv_id } },
+        },
+        sentinel_ap_bytes.clone(),
+    )));
+    let w1_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Tx",
+        "T" => Object::String(b"Clause".to_vec(), StringFormat::Literal),
+        "V" => Object::String(b"HELLO FORM".to_vec(), StringFormat::Literal),
+        "DA" => Object::String(b"0 g /Helv 8.5 Tf".to_vec(), StringFormat::Literal),
+        "Q" => 2,
+        "F" => 4,
+        "Rect" => vec![40.0.into(), 220.0.into(), 240.0.into(), 240.0.into()],
+        "P" => pid,
+        "AP" => dictionary! { "N" => ap1_id },
+    });
+    let w2_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Tx",
+        "Ff" => 4096i64,
+        "T" => Object::String(b"Schedule".to_vec(), StringFormat::Literal),
+        "V" => Object::String(b"Initial note".to_vec(), StringFormat::Literal),
+        "DA" => Object::String(b"0 g /Helv 9.5 Tf".to_vec(), StringFormat::Literal),
+        "F" => 4,
+        "Rect" => vec![40.0.into(), 60.0.into(), 200.0.into(), 180.0.into()],
+        "P" => pid,
+    });
+    doc.get_dictionary_mut(pid)
+        .unwrap()
+        .set("Annots", vec![w1_id.into(), w2_id.into()]);
+    let acro_id = doc.add_object(dictionary! {
+        "Fields" => vec![w1_id.into(), w2_id.into()],
+        "NeedAppearances" => true,
+        "DR" => dictionary! { "Font" => dictionary! { "Helv" => helv_id } },
+    });
+    let root_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    doc.get_dictionary_mut(root_id).unwrap().set("AcroForm", acro_id);
+
+    let mut pdf_bytes = Vec::new();
+    doc.save_to(&mut pdf_bytes).unwrap();
+
+    // 3. Verify PDFium renders /NeedAppearances form fields (both full page & cropped tile!)
+    render::init(None);
+    let key = "test_need_appearances_form".to_string();
+    render::open_blocking(key.clone(), pdf_bytes.clone()).expect("open pdf");
+
+    // Widget 1 rect in PDF [40, 220, 240, 240] on 400x300 => view y = 60..80, x = 40..240.
+    // At scale=2.0, view box is x=80..480, y=120..160. Render a cropped tile around it.
+    let tile = render::tile_blocking(key.clone(), 0, 2.0, 60.0, 100.0, 440, 80, false).expect("tile render");
+    let dark_px = tile
+        .chunks_exact(4)
+        .filter(|px| px[0] < 120 && px[1] < 120 && px[2] < 120)
+        .count();
+    render::close_blocking(key);
+    assert!(
+        dark_px > 50,
+        "FPDF_FFLDraw must render /NeedAppearances widget text onto cropped tile (got {dark_px} dark px)"
+    );
+
+    // 4. Verify extract_form_fields parses real /DA font size & /Q alignment
+    let mut doc2 = load_pdf_mem(&pdf_bytes).unwrap();
+    let mut fields = extract_form_fields(&doc2);
+    let f1 = fields.iter().find(|f| f.name == "Clause").unwrap();
+    assert_eq!(f1.font_size, Some(8.5));
+    assert_eq!(f1.text_align.as_deref(), Some("right"));
+
+    // 5. Modify ONLY widget 2 with a long paragraph and save:
+    //    - widget 1's untouched sentinel /AP must remain completely preserved
+    //    - widget 2's new /AP must word-wrap across multiple Tj lines
+    let f2 = fields.iter_mut().find(|f| f.name == "Schedule").unwrap();
+    f2.value = "Scope Limitation: This Producer Statement covers Lot 1 concrete driveway slabs over stormwater soakpits only and excludes Lots 2 to 4.".into();
+    f2.modified = Some(true);
+    apply_form_fields_to_doc(&mut doc2, &fields).expect("apply forms");
+
+    let ap1_after = doc2
+        .get_dictionary(w1_id)
+        .unwrap()
+        .get(b"AP")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"N")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let ap1_stream = doc2.get_object(ap1_after).unwrap().as_stream().unwrap();
+    assert_eq!(
+        ap1_stream.content, sentinel_ap_bytes,
+        "unmodified widget /AP must be preserved verbatim on save"
+    );
+
+    let ap2_ref = doc2
+        .get_dictionary(w2_id)
+        .unwrap()
+        .get(b"AP")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"N")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let ap2_text = String::from_utf8_lossy(&doc2.get_object(ap2_ref).unwrap().as_stream().unwrap().content).into_owned();
+    let tj_count = ap2_text.matches(" Tj").count();
+    assert!(
+        tj_count >= 3,
+        "multiline widget /AP must word-wrap long paragraph into >=3 Tj lines (got {tj_count}): {ap2_text}"
+    );
 }

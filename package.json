@@ -1,7 +1,7 @@
 {
   "name": "foenixpdf",
   "private": true,
-  "version": "0.2.26",
+  "version": "0.2.27",
   "description": "foenixPDF - High-performance AEC PDF markup, measurement & collaboration editor",
   "type": "module",
   "scripts": {

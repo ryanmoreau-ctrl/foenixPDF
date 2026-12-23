@@ -882,7 +882,11 @@ export const useDocStore = create<DocStore>((set, get) => ({
       importedAnnotNms: mergedImportedNms,
       statusSets: carry?.statusSets ?? payload?.statusSets,
       quantityLinks: carry?.quantityLinks ?? payload?.quantityLinks ?? [],
-      formFields: carry?.formFields ?? payload?.formFields ?? formFields,
+      formFields:
+        carry?.formFields ??
+        (formFields.length > 0 ? formFields : (payload?.formFields ?? [])).map((f) =>
+          f.modified ? { ...f, modified: undefined } : f,
+        ),
       flags: carry?.flags ?? payload?.flags ?? [],
       guides: carry?.guides ?? [],
       meta,
@@ -1110,7 +1114,9 @@ export const useDocStore = create<DocStore>((set, get) => ({
           if (payload?.spaces && payload.spaces.length > 0) patch.spaces = payload.spaces;
           if (payload?.statusSets) patch.statusSets = payload.statusSets;
           if (payload?.quantityLinks && payload.quantityLinks.length > 0) patch.quantityLinks = payload.quantityLinks;
-          const hydratedForms = payload?.formFields ?? formFields;
+          const hydratedForms = (formFields.length > 0 ? formFields : (payload?.formFields ?? [])).map((f) =>
+            f.modified ? { ...f, modified: undefined } : f,
+          );
           if (hydratedForms.length > 0) patch.formFields = hydratedForms;
           if (payload?.flags && payload.flags.length > 0) patch.flags = payload.flags;
           if (importedMarkups.length > 0) patch.bytesDiverged = true;

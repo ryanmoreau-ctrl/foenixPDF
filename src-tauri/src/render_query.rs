@@ -7,6 +7,7 @@
 //! `extract_page_rotations`) are thread-safe and never touch PDFium.
 
 use crate::pdf::{doc_to_bytes, load_pdf_mem};
+use crate::render::PdfFormEnv;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use pdfium_render::prelude::{
     PdfiumLibraryBindings, FPDF_ACTION, FPDF_BOOKMARK, FPDF_DEST, FPDF_DOCUMENT, FPDF_LINK,
@@ -1230,10 +1231,17 @@ pub fn render_file_preview_rgba(
     if doc.is_null() {
         return Err("PDFium could not open file for preview".into());
     }
+    let form = PdfFormEnv::new(lib, doc);
     let page = unsafe { lib.FPDF_LoadPage(doc, 0) };
     if page.is_null() {
+        if let Some(f) = form {
+            f.close(lib);
+        }
         unsafe { lib.FPDF_CloseDocument(doc) };
         return Err("PDFium could not load page 0 for preview".into());
+    }
+    if let Some(ref f) = form {
+        f.on_after_load_page(lib, page);
     }
     let mut sz = FS_SIZEF { width: 612.0, height: 792.0 };
     unsafe {
@@ -1252,9 +1260,18 @@ pub fn render_file_preview_rgba(
             let m = FS_MATRIX { a: scale, b: 0.0, c: 0.0, d: scale, e: 0.0, f: 0.0 };
             let clip = FS_RECTF { left: 0.0, top: 0.0, right: w as f32, bottom: h as f32 };
             lib.FPDF_RenderPageBitmapWithMatrix(bmp, page, &m, &clip, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER);
+            if let Some(ref f) = form {
+                f.draw(lib, bmp, page, scale, 0.0, 0.0);
+            }
             lib.FPDFBitmap_Destroy(bmp);
         }
+        if let Some(ref f) = form {
+            f.on_before_close_page(lib, page);
+        }
         lib.FPDF_ClosePage(page);
+        if let Some(f) = form {
+            f.close(lib);
+        }
         lib.FPDF_CloseDocument(doc);
     }
     Ok((w, h, buf))
@@ -1272,10 +1289,17 @@ pub fn render_snapshot_preview_rgba(
     if doc.is_null() {
         return Err("PDFium could not open snapshot PDF".into());
     }
+    let form = PdfFormEnv::new(lib, doc);
     let page = unsafe { lib.FPDF_LoadPage(doc, 0) };
     if page.is_null() {
+        if let Some(f) = form {
+            f.close(lib);
+        }
         unsafe { lib.FPDF_CloseDocument(doc) };
         return Err("PDFium could not load snapshot page".into());
+    }
+    if let Some(ref f) = form {
+        f.on_after_load_page(lib, page);
     }
     let mut sz = FS_SIZEF { width: 100.0, height: 100.0 };
     unsafe {
@@ -1296,9 +1320,18 @@ pub fn render_snapshot_preview_rgba(
             let m = FS_MATRIX { a: eff, b: 0.0, c: 0.0, d: eff, e: 0.0, f: 0.0 };
             let clip = FS_RECTF { left: 0.0, top: 0.0, right: w as f32, bottom: h as f32 };
             lib.FPDF_RenderPageBitmapWithMatrix(bmp, page, &m, &clip, FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER);
+            if let Some(ref f) = form {
+                f.draw(lib, bmp, page, eff, 0.0, 0.0);
+            }
             lib.FPDFBitmap_Destroy(bmp);
         }
+        if let Some(ref f) = form {
+            f.on_before_close_page(lib, page);
+        }
         lib.FPDF_ClosePage(page);
+        if let Some(f) = form {
+            f.close(lib);
+        }
         lib.FPDF_CloseDocument(doc);
     }
     Ok((w, h, buf))

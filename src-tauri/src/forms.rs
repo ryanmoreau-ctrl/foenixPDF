@@ -42,8 +42,130 @@ pub struct PdfFormField {
     pub multiline: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_align: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_new: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<bool>,
+}
+
+fn acroform_dict(doc: &Document) -> Option<&Dictionary> {
+    let root_id = doc.trailer.get(b"Root").ok()?.as_reference().ok()?;
+    let root = doc.get_dictionary(root_id).ok()?;
+    match root.get(b"AcroForm").ok()? {
+        Object::Reference(r) => doc.get_dictionary(*r).ok(),
+        Object::Dictionary(d) => Some(d),
+        _ => None,
+    }
+}
+
+/// Parse the font size from a PDF Default Appearance (`/DA`) string such as
+/// `"0 g /Helv 9.5 Tf"` or `"/Calibri 0 Tf 0 g"`. Returns `Some(0.0)` for
+/// PDF's auto-fit font size (`0 Tf`).
+pub(crate) fn parse_da_font_size(da: &str) -> Option<f64> {
+    let tokens: Vec<&str> = da.split_whitespace().collect();
+    for i in 1..tokens.len() {
+        if tokens[i] == "Tf" {
+            if let Ok(sz) = tokens[i - 1].parse::<f64>() {
+                if sz.is_finite() && sz >= 0.0 && sz <= 144.0 {
+                    return Some(sz);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_widget_font_size(doc: &Document, oid: ObjectId) -> Option<f64> {
+    let da_obj = inherited(doc, oid, b"DA").or_else(|| {
+        acroform_dict(doc).and_then(|ad| {
+            ad.get(b"DA").ok().map(|v| match v {
+                Object::Reference(r) => doc.get_object(*r).unwrap_or(v),
+                other => other,
+            })
+        })
+    });
+    match da_obj {
+        Some(Object::String(b, _)) => parse_da_font_size(&decode_pdf_string(b)),
+        _ => None,
+    }
+}
+
+fn extract_widget_align(doc: &Document, oid: ObjectId) -> Option<String> {
+    let q_obj = inherited(doc, oid, b"Q").or_else(|| {
+        acroform_dict(doc).and_then(|ad| {
+            ad.get(b"Q").ok().map(|v| match v {
+                Object::Reference(r) => doc.get_object(*r).unwrap_or(v),
+                other => other,
+            })
+        })
+    });
+    match q_obj.and_then(|o| o.as_i64().ok()) {
+        Some(1) => Some("center".into()),
+        Some(2) => Some("right".into()),
+        _ => None,
+    }
+}
+
+fn widget_mk_flags(doc: &Document, oid: ObjectId) -> (bool, bool) {
+    let mk = doc.get_dictionary(oid).ok().and_then(|d| {
+        d.get(b"MK").ok().and_then(|o| match o {
+            Object::Reference(r) => doc.get_dictionary(*r).ok(),
+            Object::Dictionary(dd) => Some(dd),
+            _ => None,
+        })
+    });
+    let Some(mk) = mk else { return (false, false) };
+    let has_bg = mk.get(b"BG").ok().and_then(|o| o.as_array().ok()).is_some_and(|a| !a.is_empty());
+    let has_bc = mk.get(b"BC").ok().and_then(|o| o.as_array().ok()).is_some_and(|a| !a.is_empty());
+    (has_bg, has_bc)
+}
+
+fn estimate_helvetica_width(s: &str, font_size: f64) -> f64 {
+    let mut units = 0.0;
+    for ch in s.chars() {
+        units += match ch {
+            'i' | 'l' | 'I' | '|' | '!' | '.' | ',' | ':' | ';' | '\'' | '`' => 0.28,
+            'j' | 'f' | 'r' | 't' | '(' | ')' | '[' | ']' | '-' | '/' | '\\' => 0.34,
+            ' ' => 0.28,
+            'm' | 'w' | 'M' | 'W' | '@' | '%' => 0.84,
+            'A'..='Z' => 0.67,
+            '0'..='9' => 0.56,
+            _ => 0.54,
+        };
+    }
+    units * font_size
+}
+
+fn wrap_lines_for_width(text: &str, max_w: f64, font_size: f64) -> Vec<String> {
+    let limit = max_w.max(font_size * 2.0);
+    let mut out = Vec::new();
+    for para in text.split('\n') {
+        let para = para.trim_end_matches('\r');
+        if para.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        for word in para.split(' ') {
+            if cur.is_empty() {
+                cur.push_str(word);
+            } else {
+                let candidate = format!("{cur} {word}");
+                if estimate_helvetica_width(&candidate, font_size) <= limit {
+                    cur = candidate;
+                } else {
+                    out.push(cur);
+                    cur = word.to_string();
+                }
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    out
 }
 
 fn inherited<'a>(doc: &'a Document, id: ObjectId, key: &[u8]) -> Option<&'a Object> {
@@ -216,6 +338,9 @@ pub fn extract_form_fields(doc: &Document) -> Vec<PdfFormField> {
                 None
             };
 
+            let font_size = extract_widget_font_size(doc, *oid);
+            let text_align = extract_widget_align(doc, *oid);
+
             out.push(PdfFormField {
                 id: format!("widget-{}-{}", oid.0, oid.1),
                 name: field_name,
@@ -233,8 +358,10 @@ pub fn extract_form_fields(doc: &Document) -> Vec<PdfFormField> {
                 read_only: if read_only { Some(true) } else { None },
                 required: if required { Some(true) } else { None },
                 multiline: if multiline { Some(true) } else { None },
-                font_size: Some(11.0),
+                font_size,
+                text_align,
                 is_new: None,
+                modified: None,
             });
         }
     }
@@ -248,19 +375,51 @@ struct WidgetApSpec<'a> {
     value: &'a str,
     export_val: &'a str,
     font_size: f64,
+    multiline: bool,
+    text_align: Option<&'a str>,
+    is_new: bool,
+    draw_bg: bool,
+    draw_border: bool,
 }
 
 /// Build an ISO 32000 appearance stream (`/AP /N`) for a text, choice, or checkbox widget.
 fn build_widget_ap(doc: &mut Document, fonts: &FontSet, spec: &WidgetApSpec<'_>, checked: bool) -> ObjectId {
-    let WidgetApSpec { kind, w, h, value, font_size, .. } = *spec;
+    let WidgetApSpec {
+        kind,
+        w,
+        h,
+        value,
+        font_size,
+        multiline,
+        text_align,
+        is_new,
+        draw_bg,
+        draw_border,
+        ..
+    } = *spec;
     let mut p = Painter::new();
     let f = fonts.helvetica(false, false);
-    // Light subtle field border
-    p.fill_color("#f8fafc");
-    p.stroke_color("#94a3b8");
-    p.line_width(0.6);
-    p.rect(0.3, 0.3, (w - 0.6).max(1.0), (h - 0.6).max(1.0));
-    p.fill_stroke();
+
+    if is_new {
+        // Newly authored fields get a clean light backdrop & subtle border.
+        p.fill_color("#f8fafc");
+        p.stroke_color("#94a3b8");
+        p.line_width(0.6);
+        p.rect(0.3, 0.3, (w - 0.6).max(1.0), (h - 0.6).max(1.0));
+        p.fill_stroke();
+    } else {
+        if draw_bg || kind == "dropdown" || kind == "listbox" {
+            p.fill_color("#ffffff");
+            p.rect(0.0, 0.0, w.max(1.0), h.max(1.0));
+            p.fill();
+        }
+        if draw_border || kind == "checkbox" || kind == "radio" {
+            p.stroke_color("#0f172a");
+            p.line_width(0.75);
+            p.rect(0.375, 0.375, (w - 0.75).max(1.0), (h - 0.75).max(1.0));
+            p.stroke();
+        }
+    }
 
     match kind {
         "checkbox" | "radio" => {
@@ -282,17 +441,44 @@ fn build_widget_ap(doc: &mut Document, fonts: &FontSet, spec: &WidgetApSpec<'_>,
         }
         _ => {
             if !value.is_empty() {
-                let sz = font_size.clamp(6.0, (h * 0.78).max(7.0));
-                let mut y = h - sz - 3.0;
-                if y < 2.0 {
-                    y = (h - sz * 0.72) / 2.0;
-                }
-                for line in value.lines() {
+                let effective_multiline = multiline || (h > 22.0 && value.contains('\n'));
+                let sz = if font_size > 0.0 {
+                    if effective_multiline {
+                        font_size.clamp(5.0, 36.0)
+                    } else {
+                        font_size.clamp(5.0, (h * 0.85).max(6.0))
+                    }
+                } else if effective_multiline {
+                    9.5f64.min((h * 0.65).max(6.0))
+                } else {
+                    (h * 0.72).clamp(6.0, 12.0)
+                };
+
+                let lines = if effective_multiline {
+                    wrap_lines_for_width(value, (w - 5.0).max(10.0), sz)
+                } else {
+                    vec![value.replace(['\r', '\n'], " ")]
+                };
+
+                let mut y = if effective_multiline {
+                    let top = h - sz - 2.0;
+                    if top < 1.5 { ((h - sz * 0.72) / 2.0).max(1.5) } else { top }
+                } else {
+                    ((h - sz * 0.72) / 2.0).max(1.5)
+                };
+
+                for line in &lines {
                     if y < 1.0 {
                         break;
                     }
-                    p.text(&f, sz, 3.5, y, line, "#0f172a");
-                    y -= sz * 1.25;
+                    let lw = estimate_helvetica_width(line, sz);
+                    let x = match text_align {
+                        Some("center") => ((w - lw) / 2.0).max(2.0),
+                        Some("right") => (w - lw - 2.5).max(2.0),
+                        _ => 2.5,
+                    };
+                    p.text(&f, sz, x, y, line, "#0f172a");
+                    y -= sz * 1.18;
                 }
             }
         }
@@ -368,8 +554,60 @@ pub fn apply_form_fields_to_doc(doc: &mut Document, fields: &[PdfFormField]) -> 
 
     for f in fields {
         if let Some(&oid) = existing_by_id.get(&f.id) {
+            // Never overwrite a signature widget's appearance stream during form saving;
+            // cryptographic signature appearances are authored by the signing flow.
+            if f.kind == "signature" {
+                continue;
+            }
             let exp = f.export_value.as_deref().unwrap_or("Yes");
             let is_checked = f.checked.unwrap_or(false);
+            let parent_id = doc
+                .get_dictionary(oid)
+                .ok()
+                .and_then(|d| d.get(b"Parent").ok())
+                .and_then(|o| o.as_reference().ok());
+
+            // Preserve original widget `/AP` streams when the field value has not changed,
+            // so saving markups onto an existing filled form (e.g. Adobe/Word PS4 forms)
+            // never destroys its native typography or layout.
+            let has_ap = doc
+                .get_dictionary(oid)
+                .ok()
+                .is_some_and(|d| d.has(b"AP"));
+            let existing_val = match inherited(doc, oid, b"V") {
+                Some(Object::String(b, _)) => decode_pdf_string(b),
+                Some(Object::Name(n)) => String::from_utf8_lossy(n).into_owned(),
+                _ => String::new(),
+            };
+            let value_changed = if f.kind == "checkbox" || f.kind == "radio" {
+                let as_name = doc
+                    .get_dictionary(oid)
+                    .ok()
+                    .and_then(|d| d.get(b"AS").ok())
+                    .and_then(|o| o.as_name().ok())
+                    .map(|n| String::from_utf8_lossy(n).into_owned());
+                let active = as_name.unwrap_or(existing_val);
+                let existing_checked = !active.is_empty() && active != "Off";
+                existing_checked != is_checked
+            } else {
+                existing_val != f.value
+            };
+
+            if f.kind == "checkbox" || f.kind == "radio" {
+                if let Some(pid) = parent_id {
+                    let entry = parent_btn_vals.entry(pid).or_insert(None);
+                    if is_checked {
+                        *entry = Some(exp.to_string());
+                    }
+                }
+            }
+
+            if f.modified != Some(true) && !value_changed && has_ap {
+                continue;
+            }
+
+            let (draw_bg, draw_border) = widget_mk_flags(doc, oid);
+            let da_size = f.font_size.or_else(|| extract_widget_font_size(doc, oid)).unwrap_or(0.0);
             let ap_dict = build_widget_ap_dict(
                 doc,
                 &fonts,
@@ -379,23 +617,17 @@ pub fn apply_form_fields_to_doc(doc: &mut Document, fields: &[PdfFormField]) -> 
                     h: f.rect.h,
                     value: &f.value,
                     export_val: exp,
-                    font_size: f.font_size.unwrap_or(11.0),
+                    font_size: da_size,
+                    multiline: f.multiline.unwrap_or(false),
+                    text_align: f.text_align.as_deref(),
+                    is_new: false,
+                    draw_bg,
+                    draw_border,
                 },
             );
-            let parent_id = doc
-                .get_dictionary(oid)
-                .ok()
-                .and_then(|d| d.get(b"Parent").ok())
-                .and_then(|o| o.as_reference().ok());
 
             if f.kind == "checkbox" || f.kind == "radio" {
                 let state = if is_checked { exp } else { "Off" };
-                if let Some(pid) = parent_id {
-                    let entry = parent_btn_vals.entry(pid).or_insert(None);
-                    if is_checked {
-                        *entry = Some(exp.to_string());
-                    }
-                }
                 with_dict(doc, oid, |d| {
                     if parent_id.is_none() {
                         d.set("V", Object::Name(state.as_bytes().to_vec()));
@@ -455,6 +687,11 @@ pub fn apply_form_fields_to_doc(doc: &mut Document, fields: &[PdfFormField]) -> 
                     value: &f.value,
                     export_val: exp,
                     font_size: f.font_size.unwrap_or(11.0),
+                    multiline: f.multiline.unwrap_or(false),
+                    text_align: f.text_align.as_deref(),
+                    is_new: true,
+                    draw_bg: true,
+                    draw_border: true,
                 },
             );
 
@@ -520,6 +757,11 @@ pub fn apply_form_fields_to_doc(doc: &mut Document, fields: &[PdfFormField]) -> 
         with_dict(doc, pid, |d| {
             d.set("V", Object::Name(state.as_bytes().to_vec()));
         });
+    }
+
+    // Only touch catalog `/AcroForm` if we authored new fields or updated appearances.
+    if updated == 0 && new_field_refs.is_empty() {
+        return Ok(0);
     }
 
     // Ensure catalog has /AcroForm with /Fields & /DR

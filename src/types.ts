@@ -290,8 +290,11 @@ export interface PdfFormField {
   required?: boolean;
   multiline?: boolean;
   fontSize?: number;
+  textAlign?: "left" | "center" | "right";
   /** True when newly authored in foenixPDF (not yet in source PDF). */
   isNew?: boolean;
+  /** True when modified in memory during the current session (PDFium canvas still holds pre-edit value). */
+  modified?: boolean;
 }
 
 /** Viewport guide dragged from a ruler (in view-space PDF points). */
