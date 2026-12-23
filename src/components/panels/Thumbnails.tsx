@@ -11,13 +11,19 @@ import { fetchNativeThumb, scheduleThumbPrewarm, thumbCache } from "../../core/t
 import { useContextMenu, type CtxItem } from "../ContextMenu";
 import { MarkupSvg, type MarkupRenderCtx } from "../MarkupSvg";
 import { navigate } from "../Viewport";
-import { askText, showAlert } from "../../core/ask";
+import { askChoice, askText, showAlert } from "../../core/ask";
 import { openSetScaleDialog } from "../SetScaleDialog";
 import { calibrationForPage, viewportsOn } from "../../core/measure";
 import { isMetricUnit } from "../../core/scales";
 import { flattenAllInteractive, flattenMarkups } from "../../core/flatten";
 import { captureSnapshot } from "../../core/contentTools";
-import { exportMarkupsList } from "../../core/actions";
+import { exportMarkupsList, openBytes, openPath } from "../../core/actions";
+import {
+  fileBaseName,
+  formatDropLocation,
+  formatDroppedFileSummary,
+  registerThumbDropHandler,
+} from "../../core/thumbDrop";
 import { DELETE_SHORTCUT } from "../../core/toolbars";
 import {
   computeThumbColumns,
@@ -42,6 +48,7 @@ import {
   duplicatePages,
   insertBlankPages,
   insertPagesFromFiles,
+  insertPagesFromPaths,
   keepUserBookmarks,
   movePages,
   pageMapOf,
@@ -523,6 +530,7 @@ export function Thumbnails() {
     return next;
   }, [doc?.markups, doc?.layers]);
 
+  const panelRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const [listWidth, setListWidth] = useState(260);
   /** Debounced raster size so dragging the slider scales CSS at 60fps and renders sharp on settle. */
@@ -574,10 +582,17 @@ export function Thumbnails() {
 
   /** Active drop indicator (for drag-to-reorder or clipboard paste hover). */
   const [dropTarget, setDropTarget] = useState<GridDropTarget | null>(null);
+  /** External OS files currently being dragged over this Thumbnails panel. */
+  const [extDragFiles, setExtDragFiles] = useState<string[] | null>(null);
+  const [extDropTarget, setExtDropTarget] = useState<GridDropTarget | null>(null);
+  const extDropTargetRef = useRef<GridDropTarget | null>(null);
+  extDropTargetRef.current = extDropTarget;
   /** Pages currently being dragged, or empty when idle. */
   const [draggingPages, setDraggingPages] = useState<number[]>([]);
   const [dragBadge, setDragBadge] = useState<{ x: number; y: number; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  busyRef.current = busy;
 
   /** Multi-selection (0-based page indices). */
   const [picked, setPicked] = useState<number[]>([]);
@@ -686,6 +701,10 @@ export function Thumbnails() {
 
   const cols = computeThumbColumns(listWidth, thumbSize);
   const multiCol = cols > 1;
+  const multiColRef = useRef(multiCol);
+  multiColRef.current = multiCol;
+  const docRef = useRef(doc);
+  docRef.current = doc;
 
   /** Collect bounding boxes of every rendered thumbnail card in document order. */
   const measureThumbRects = useCallback((): BoxRect[] => {
@@ -698,6 +717,119 @@ export function Thumbnails() {
     }
     return out;
   }, []);
+
+  // Register as the external OS file drag-and-drop target for inserting pages at the
+  // dropped thumbnail position (prompting the user to confirm before modifying the doc).
+  useEffect(() => {
+    const pointInsidePanel = (x: number, y: number): boolean => {
+      const panel = panelRef.current;
+      if (!panel) return false;
+      const r = panel.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+      return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+    };
+
+    const resolveExternalTarget = (x: number, y: number): GridDropTarget | null => {
+      const rects = measureThumbRects();
+      if (rects.length === 0) return null;
+      return resolveGridDrop(rects, x, y, multiColRef.current);
+    };
+
+    const clearExtDrag = () => {
+      setExtDragFiles((prev) => (prev ? null : prev));
+      setExtDropTarget((prev) => (prev ? null : prev));
+    };
+
+    return registerThumbDropHandler({
+      onDragOver(clientX, clientY, fileNames) {
+        const d = docRef.current;
+        if (!d || d.stampEdit || busyRef.current || !pointInsidePanel(clientX, clientY)) {
+          clearExtDrag();
+          return false;
+        }
+        // Gently auto-scroll the thumbnails container when dragging near its top/bottom edge.
+        const container = listRef.current;
+        if (container) {
+          const cr = container.getBoundingClientRect();
+          const zone = 34;
+          if (clientY >= cr.top && clientY < cr.top + zone) {
+            container.scrollTop -= Math.max(4, Math.round((cr.top + zone - clientY) * 0.35));
+          } else if (clientY <= cr.bottom && clientY > cr.bottom - zone) {
+            container.scrollTop += Math.max(4, Math.round((clientY - (cr.bottom - zone)) * 0.35));
+          }
+        }
+        const target = resolveExternalTarget(clientX, clientY);
+        setExtDragFiles(fileNames);
+        setExtDropTarget(target);
+        return true;
+      },
+      onDragLeave() {
+        clearExtDrag();
+      },
+      onDropPaths(clientX, clientY, paths) {
+        const d = docRef.current;
+        if (!d || d.stampEdit || paths.length === 0 || !pointInsidePanel(clientX, clientY)) {
+          clearExtDrag();
+          return false;
+        }
+        const target = resolveExternalTarget(clientX, clientY) ?? extDropTargetRef.current;
+        const gap = Math.max(0, Math.min(d.numPages, target?.index ?? d.numPages));
+        clearExtDrag();
+
+        const names = paths.map(fileBaseName);
+        const where = formatDropLocation(gap, d.numPages, d.pageLabels);
+        const what = formatDroppedFileSummary(names);
+        const docId = d.id;
+        const docName = d.name;
+
+        void (async () => {
+          const ans = await askChoice({
+            title: paths.length === 1 ? `Insert “${names[0]}”?` : `Insert ${paths.length} files?`,
+            message: `Add ${what} ${where} in “${docName}”?`,
+            choices: [
+              { id: "insert", label: "Insert here", primary: true },
+              { id: "open", label: paths.length === 1 ? "Open as new tab" : "Open as new tabs" },
+              { id: "cancel", label: "Cancel" },
+            ],
+          });
+          if (ans === "insert") {
+            await insertPagesFromPaths(docId, paths, gap, setBusy, setStatus);
+          } else if (ans === "open") {
+            for (const p of paths) await openPath(p);
+          }
+        })();
+        return true;
+      },
+      onDropFiles(clientX, clientY, files) {
+        const d = docRef.current;
+        if (!d || d.stampEdit || files.length === 0 || !pointInsidePanel(clientX, clientY)) {
+          clearExtDrag();
+          return false;
+        }
+        const target = resolveExternalTarget(clientX, clientY) ?? extDropTargetRef.current;
+        const gap = Math.max(0, Math.min(d.numPages, target?.index ?? d.numPages));
+        clearExtDrag();
+
+        const names = files.map((f) => f.name);
+        const where = formatDropLocation(gap, d.numPages, d.pageLabels);
+        const what = formatDroppedFileSummary(names);
+        void (async () => {
+          const ans = await askChoice({
+            title: files.length === 1 ? `Insert “${names[0]}”?` : `Insert ${files.length} files?`,
+            message: `Inserting pages from external files requires the desktop app. Open ${what} as ${files.length === 1 ? "a new tab" : "new tabs"} instead (dropped ${where})?`,
+            choices: [
+              { id: "open", label: files.length === 1 ? "Open as new tab" : "Open as new tabs", primary: true },
+              { id: "cancel", label: "Cancel" },
+            ],
+          });
+          if (ans === "open") {
+            for (const f of files) await openBytes(f.name, await f.arrayBuffer());
+          }
+        })();
+        return true;
+      },
+    });
+  }, [measureThumbRects, setStatus]);
 
   const startRename = useCallback((page: number) => {
     const d = useDocStore.getState().docs.find((x) => x.id === useDocStore.getState().activeId);
@@ -1096,7 +1228,8 @@ export function Thumbnails() {
   };
 
   const canPaste = !!pageClipboard;
-  const caretLive = draggingPages.length > 0 || canPaste;
+  const activeDropTarget = extDragFiles ? extDropTarget : dropTarget;
+  const caretLive = draggingPages.length > 0 || canPaste || extDragFiles !== null;
 
   const onMove = (e: React.MouseEvent) => {
     if (!caretLive || draggingPages.length > 0) return;
@@ -1366,7 +1499,7 @@ export function Thumbnails() {
   const targetsNow = pageTargets();
 
   return (
-    <div className="thumbnails-panel">
+    <div className={`thumbnails-panel ${extDragFiles ? "ext-drag-over" : ""}`} ref={panelRef}>
       {/* AEC-style top panel toolbar */}
       <div className="panel-toolbar thumb-toolbar" role="toolbar" aria-label="Thumbnails toolbar">
         <button
@@ -1441,8 +1574,8 @@ export function Thumbnails() {
         onContextMenu={onEmptyArea}
       >
         {Array.from({ length: doc.numPages }, (_, i) => {
-          const dropSide = caretLive && dropTarget?.anchor === i ? dropTarget.side : undefined;
-          const dropAxis = dropSide ? (dropTarget?.verticalBar ? "v" : "h") : undefined;
+          const dropSide = caretLive && activeDropTarget?.anchor === i ? activeDropTarget.side : undefined;
+          const dropAxis = dropSide ? (activeDropTarget?.verticalBar ? "v" : "h") : undefined;
           return (
             <div
               key={i}
@@ -1484,7 +1617,14 @@ export function Thumbnails() {
         })}
       </div>
 
-      {canPaste && (
+      {extDragFiles && (
+        <div className="thumb-drop-hint">
+          Drop to insert <b>{formatDroppedFileSummary(extDragFiles)}</b>{" "}
+          {formatDropLocation(extDropTarget?.index ?? doc.numPages, doc.numPages, doc.pageLabels)}
+        </div>
+      )}
+
+      {canPaste && !extDragFiles && (
         <div className="thumb-clip-hint">
           {pageClipboard!.pages.length} page{pageClipboard!.pages.length === 1 ? "" : "s"} copied from{" "}
           <b>{pageClipboard!.docName}</b> — Ctrl+V or right-click to paste at the line

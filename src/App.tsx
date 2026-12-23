@@ -21,6 +21,14 @@ import { openStampInEditor } from "./core/stampEditor";
 import { StampEditorBar } from "./components/StampEditorBar";
 import { openFilesInteractive, openPath, saveActiveDocument, printActiveDocument, openBytes, fitSelectionToText, flipSelection, changeSelectionCase, closeDocumentInteractive } from "./core/actions";
 import { isTauri, isOpenable, setConvertMenu } from "./core/commands";
+import {
+  fileBaseName,
+  notifyThumbDragLeave,
+  notifyThumbDragOver,
+  notifyThumbDropFiles,
+  notifyThumbDropPaths,
+  tauriDropToClient,
+} from "./core/thumbDrop";
 import { runOcrOn } from "./core/ocr";
 import { navigate, navigateDelta } from "./components/Viewport";
 import { translateMarkup } from "./core/geometry";
@@ -332,17 +340,49 @@ export default function App() {
   useEffect(() => {
     if (!isTauri) return;
     let unlisten: (() => void) | undefined;
+    let draggingNames: string[] = [];
     (async () => {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
       unlisten = await getCurrentWindow().onDragDropEvent((event) => {
-        if (event.payload.type === "drop") {
-          for (const path of event.payload.paths) {
-            if (isOpenable(path)) void openPath(path);
+        const p = event.payload;
+        if (p.type === "enter") {
+          const openable = p.paths.filter(isOpenable);
+          draggingNames = openable.map(fileBaseName);
+          if (openable.length > 0) {
+            const pt = tauriDropToClient(p.position);
+            notifyThumbDragOver(pt.x, pt.y, draggingNames);
+          } else {
+            notifyThumbDragLeave();
+          }
+        } else if (p.type === "over") {
+          if (draggingNames.length > 0) {
+            const pt = tauriDropToClient(p.position);
+            notifyThumbDragOver(pt.x, pt.y, draggingNames);
+          }
+        } else if (p.type === "leave") {
+          draggingNames = [];
+          notifyThumbDragLeave();
+        } else if (p.type === "drop") {
+          draggingNames = [];
+          const openable = p.paths.filter(isOpenable);
+          if (openable.length === 0) {
+            notifyThumbDragLeave();
+            return;
+          }
+          const pt = tauriDropToClient(p.position);
+          if (notifyThumbDropPaths(pt.x, pt.y, openable)) {
+            return;
+          }
+          for (const path of openable) {
+            void openPath(path);
           }
         }
       });
     })();
-    return () => unlisten?.();
+    return () => {
+      notifyThumbDragLeave();
+      unlisten?.();
+    };
   }, []);
 
   // The OS clipboard in a browser tab, in both directions: anything copied in
@@ -382,21 +422,38 @@ export default function App() {
     const onDrop = async (e: DragEvent) => {
       e.preventDefault();
       setDragOver(false);
-      for (const f of Array.from(e.dataTransfer?.files ?? [])) {
-        if (f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf")) {
-          await openBytes(f.name, await f.arrayBuffer());
-        }
+      const pdfs = Array.from(e.dataTransfer?.files ?? []).filter(
+        (f) => f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf"),
+      );
+      if (pdfs.length === 0) {
+        notifyThumbDragLeave();
+        return;
+      }
+      if (notifyThumbDropFiles(e.clientX, e.clientY, pdfs)) {
+        return;
+      }
+      for (const f of pdfs) {
+        await openBytes(f.name, await f.arrayBuffer());
       }
     };
     const onOver = (e: DragEvent) => {
       e.preventDefault();
-      setDragOver(true);
+      const count = e.dataTransfer?.items?.length || 1;
+      const names = Array.from({ length: count }, (_, i) => (count === 1 ? "PDF file" : `file ${i + 1}`));
+      const overThumb = notifyThumbDragOver(e.clientX, e.clientY, names);
+      setDragOver(!overThumb);
     };
-    const onLeave = () => setDragOver(false);
+    const onLeave = (e: DragEvent) => {
+      if (e.relatedTarget === null) {
+        setDragOver(false);
+        notifyThumbDragLeave();
+      }
+    };
     window.addEventListener("drop", onDrop);
     window.addEventListener("dragover", onOver);
     window.addEventListener("dragleave", onLeave);
     return () => {
+      notifyThumbDragLeave();
       window.removeEventListener("drop", onDrop);
       window.removeEventListener("dragover", onOver);
       window.removeEventListener("dragleave", onLeave);

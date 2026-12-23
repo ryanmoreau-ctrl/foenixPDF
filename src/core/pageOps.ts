@@ -13,7 +13,7 @@ import { askConfirm, showAlert } from "./ask";
 import { uid } from "./id";
 import { remapGroupIds } from "./groups";
 import { closingPdf, loadPdf } from "./pdfjs";
-import { isTauri, readFileBytes, savePdf, writeFileBytes } from "./commands";
+import { convertToPdf, isConvertible, isTauri, readFileBytes, savePdf, writeFileBytes } from "./commands";
 import {
   makeInsertPageMap,
   repageFlags,
@@ -571,27 +571,25 @@ export async function insertBlankPages(
   }
 }
 
-/** Pick one or more external PDF files and splice all their pages into `docId` at gap `atGap`. */
-export async function insertPagesFromFiles(
+/**
+ * Splice all pages from one or more external file paths (PDFs, images, Office/Markdown
+ * documents — convertible formats are converted to PDF automatically) into `docId` at
+ * gap `atGap` (`0..doc.numPages`).
+ */
+export async function insertPagesFromPaths(
   docId: string,
+  paths: string[],
   atGap: number,
   setBusy: BusySetter,
   setStatus: StatusSetter,
 ): Promise<boolean> {
   const store = useDocStore.getState();
   const doc = store.docs.find((d) => d.id === docId);
-  if (!doc || !docRegistry.get(docId)) return false;
+  if (!doc || !docRegistry.get(docId) || !paths.length) return false;
   if (!isTauri) {
-    void showAlert("Insert Pages from File", "Inserting pages from external PDF files requires the desktop app.");
+    void showAlert("Insert Pages from File", "Inserting pages from external files requires the desktop app.");
     return false;
   }
-  const picked = await dialogOpen({
-    multiple: true,
-    filters: [{ name: "PDF", extensions: ["pdf"] }],
-  });
-  if (!picked) return false;
-  const paths = Array.isArray(picked) ? picked : [picked];
-  if (!paths.length) return false;
 
   setBusy(true);
   let curBytes: ArrayBuffer | null = null;
@@ -601,7 +599,14 @@ export async function insertPagesFromFiles(
   try {
     const { insertPages } = await import("./commands");
     for (const path of paths) {
-      const srcBytes = await readFileBytes(path);
+      const base = path.split(/[\\/]/).pop() ?? path;
+      let srcBytes: ArrayBuffer;
+      if (isConvertible(path)) {
+        setStatus(`Converting ${base} to PDF…`);
+        srcBytes = await convertToPdf(path);
+      } else {
+        srcBytes = await readFileBytes(path);
+      }
       const srcPdf = await loadPdf(srcBytes.slice(0));
       let n = 0;
       let srcLabels: (string | null)[] | null = null;
@@ -623,7 +628,7 @@ export async function insertPagesFromFiles(
       totalAdded += n;
     }
     if (!curBytes || totalAdded === 0) {
-      void showAlert("Insert Pages", "The selected PDF file(s) had no pages to insert.");
+      void showAlert("Insert Pages", "The dropped file(s) had no pages to insert.");
       return false;
     }
     const to = makeInsertPageMap(gap, totalAdded);
@@ -658,6 +663,30 @@ export async function insertPagesFromFiles(
   } finally {
     setBusy(false);
   }
+}
+
+/** Pick one or more external PDF files and splice all their pages into `docId` at gap `atGap`. */
+export async function insertPagesFromFiles(
+  docId: string,
+  atGap: number,
+  setBusy: BusySetter,
+  setStatus: StatusSetter,
+): Promise<boolean> {
+  const store = useDocStore.getState();
+  const doc = store.docs.find((d) => d.id === docId);
+  if (!doc || !docRegistry.get(docId)) return false;
+  if (!isTauri) {
+    void showAlert("Insert Pages from File", "Inserting pages from external PDF files requires the desktop app.");
+    return false;
+  }
+  const picked = await dialogOpen({
+    multiple: true,
+    filters: [{ name: "PDF", extensions: ["pdf"] }],
+  });
+  if (!picked) return false;
+  const paths = Array.isArray(picked) ? picked : [picked];
+  if (!paths.length) return false;
+  return insertPagesFromPaths(docId, paths, atGap, setBusy, setStatus);
 }
 
 /**
