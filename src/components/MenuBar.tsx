@@ -54,6 +54,7 @@ const SHORTCUTS = `Ctrl+N New PDF · Ctrl+O Open · Ctrl+S Save · Ctrl+P Print
 Ctrl+Z Undo · Ctrl+Shift+Z Redo
 Ctrl+C/X/V Cut/Copy/Paste · Ctrl+D Duplicate
 Ctrl+G Group · Ctrl+Shift+G Ungroup · Tab / ${ALT_KEY}+click Select inside group
+Ctrl+Shift+[ Send to Back · Ctrl+Shift+] Bring to Front · Ctrl+[ / Ctrl+] Backward / Forward
 Ctrl+Alt+L/T/R/B/E/M Align Left/Top/Right/Bottom/Center/Middle (to primary)
 Ctrl+Alt+H / Ctrl+Alt+V (or Alt+Shift+H/V) Flip Horizontal / Vertical
 Ctrl+A Select all on page · Ctrl+F Search
@@ -66,6 +67,7 @@ Del Delete · Esc Deselect/cancel · Arrows Nudge
 
 Polygon/polyline tools: click to add points, click the start
 point / double-click / Enter to finish, Esc to cancel.
+Area / Volume / Cloud tools: click & drag for a rectangle, or click & release to place polygon points.
 Shift+click an edge: add node · Shift+right-click a node: remove it.
 Hold Shift while drawing or dragging to lock to horizontal/vertical
 (box tools draw a square); Alt bypasses snapping.
@@ -234,10 +236,10 @@ function MenuDropdown({ label, onClose }: { label: string; onClose: () => void }
           label: "Order",
           disabled: !hasSel,
           submenu: [
-            { label: "Bring to Front", action: () => docStore.reorderSelection("front") },
-            { label: "Bring Forward", action: () => docStore.reorderSelection("forward") },
-            { label: "Send Backward", action: () => docStore.reorderSelection("backward") },
-            { label: "Send to Back", action: () => docStore.reorderSelection("back") },
+            { label: "Bring to Front", shortcut: "Ctrl+Shift+]", action: () => docStore.reorderSelection("front") },
+            { label: "Bring Forward", shortcut: "Ctrl+]", action: () => docStore.reorderSelection("forward") },
+            { label: "Send Backward", shortcut: "Ctrl+[", action: () => docStore.reorderSelection("backward") },
+            { label: "Send to Back", shortcut: "Ctrl+Shift+[", action: () => docStore.reorderSelection("back") },
           ],
         },
         { sep: true, label: "" },

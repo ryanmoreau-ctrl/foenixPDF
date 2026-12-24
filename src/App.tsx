@@ -583,6 +583,20 @@ export default function App() {
       }
 
       if (mod && !e.altKey) {
+        // Z-order shortcuts (Shift+Ctrl+[ Send to Back, Shift+Ctrl+] Bring to Front,
+        // Ctrl+[ Send Backward, Ctrl+] Bring Forward). Checked by `code` as well as
+        // `key` because Shift+[ emits "{" / Shift+] emits "}" and Ctrl+[ can emit a
+        // control character on macOS.
+        if (e.code === "BracketLeft" || e.key === "[" || e.key === "{") {
+          e.preventDefault();
+          if (d && ds.selection.length) ds.reorderSelection(e.shiftKey ? "back" : "backward");
+          return;
+        }
+        if (e.code === "BracketRight" || e.key === "]" || e.key === "}") {
+          e.preventDefault();
+          if (d && ds.selection.length) ds.reorderSelection(e.shiftKey ? "front" : "forward");
+          return;
+        }
         // Ctrl+Shift+C / Cmd+Shift+C toggles Format Painter, not a copy — checked
         // by `code` as well as `key` because Ctrl+Shift+C can emit a control
         // character on macOS, and preempts the text-selection copy branch below.

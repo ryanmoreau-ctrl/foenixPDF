@@ -53,6 +53,7 @@ import {
   calibrationAt,
   calibrationForMarkup,
   calibrationForPage,
+  formatArea,
   formatLength,
   resolveSketchUnit,
   segmentToRealInches,
@@ -1573,24 +1574,32 @@ function PageViewImpl({
   );
 
   const hitMarkup = useCallback(
-    (p: Point): Markup | null => {
+    (p: Point, preferSelected = false): Markup | null => {
       const tol = 3 / scaleRef.current + 2;
-      const cands = pageSpatialIndex ? pageSpatialIndex.queryPointRev(p, tol) : null;
-      // Pass 1: lines only — outlines, strokes, leaders. The line under the
-      // pointer is the shape being pointed at, even where a filled shape is
-      // stacked over it: a fill used to win here, so a shape drawn inside a
-      // filled one could not be picked up by its own edge.
-      if (cands) {
-        for (let i = 0; i < cands.length; i++) {
-          if (hitTest(cands[i], p, tol, true)) return cands[i];
+      const pickBest = (list: Markup[], reverse: boolean): Markup | null => {
+        const len = list.length;
+        // Pass 1: lines only — outlines, strokes, leaders. The line under the
+        // pointer is the shape being pointed at, even where a filled shape is
+        // stacked over it: a fill used to win here, so a shape drawn inside a
+        // filled one could not be picked up by its own edge.
+        for (let k = 0; k < len; k++) {
+          const m = list[reverse ? len - 1 - k : k];
+          if (hitTest(m, p, tol, true)) return m;
         }
-        for (let i = 0; i < cands.length; i++) {
-          if (hitTest(cands[i], p, tol)) return cands[i];
+        // Pass 1b: filled interiors and box markups (text, stamps, pictures).
+        for (let k = 0; k < len; k++) {
+          const m = list[reverse ? len - 1 - k : k];
+          if (hitTest(m, p, tol)) return m;
         }
+        // Pass 2: interiors of closed shapes that carry no fill (polygons, clouds,
+        // rectangles…) so they can be grabbed and moved from the inside. Nested,
+        // the smallest one round the pointer wins: inside a box drawn within a
+        // bigger one, the inner box is the one being pointed at, whichever was
+        // drawn last.
         let best: Markup | null = null;
         let bestArea = Infinity;
-        for (let i = 0; i < cands.length; i++) {
-          const m = cands[i];
+        for (let k = 0; k < len; k++) {
+          const m = list[reverse ? len - 1 - k : k];
           if (!hitTestInterior(m, p)) continue;
           const bb = cachedMarkupBBox(m);
           const area = (bb.maxX - bb.minX) * (bb.maxY - bb.minY);
@@ -1600,32 +1609,29 @@ function PageViewImpl({
           }
         }
         return best;
-      }
-      for (let i = pageMarkups.length - 1; i >= 0; i--) {
-        if (hitTest(pageMarkups[i], p, tol, true)) return pageMarkups[i];
-      }
-      // Pass 1b: filled interiors and box markups (text, stamps, pictures).
-      for (let i = pageMarkups.length - 1; i >= 0; i--) {
-        if (hitTest(pageMarkups[i], p, tol)) return pageMarkups[i];
-      }
-      // Pass 2: interiors of closed shapes that carry no fill (polygons, clouds,
-      // rectangles…) so they can be grabbed and moved from the inside. Nested,
-      // the smallest one round the pointer wins: inside a box drawn within a
-      // bigger one, the inner box is the one being pointed at, whichever was
-      // drawn last.
-      let best: Markup | null = null;
-      let bestArea = Infinity;
-      for (let i = pageMarkups.length - 1; i >= 0; i--) {
-        const m = pageMarkups[i];
-        if (!hitTestInterior(m, p)) continue;
-        const bb = cachedMarkupBBox(m);
-        const area = (bb.maxX - bb.minX) * (bb.maxY - bb.minY);
-        if (area < bestArea) {
-          best = m;
-          bestArea = area;
+      };
+
+      // When a buried markup in an overlapping stack is already selected (e.g.
+      // chosen via the Shift cycle menu or Markups List), clicking, dragging,
+      // double-clicking, or right-clicking inside it prioritizes that selected
+      // markup instead of letting a covering markup on top steal the click.
+      if (preferSelected) {
+        const selIds = useDocStore.getState().selection;
+        if (selIds.length > 0) {
+          const selSet = new Set(selIds);
+          const selCands: Markup[] = [];
+          for (let i = pageMarkups.length - 1; i >= 0; i--) {
+            if (selSet.has(pageMarkups[i].id)) selCands.push(pageMarkups[i]);
+          }
+          if (selCands.length > 0) {
+            const selHit = pickBest(selCands, false);
+            if (selHit) return selHit;
+          }
         }
       }
-      return best;
+
+      const cands = pageSpatialIndex ? pageSpatialIndex.queryPointRev(p, tol) : null;
+      return cands ? pickBest(cands, false) : pickBest(pageMarkups, true);
     },
     [pageMarkups, pageSpatialIndex],
   );
@@ -2294,19 +2300,22 @@ function PageViewImpl({
     }
 
     if (tool === "select") {
-      const hit = hitMarkup(p);
+      // Shift+click on the selected polygon-type markup inserts a node on its
+      // edge even when another markup covers that edge.
+      if (e.shiftKey && !e.altKey) {
+        const selHit = hitMarkup(p, true);
+        if (
+          selHit &&
+          !selHit.locked &&
+          VERTEX_EDIT_TYPES.includes(selHit.type) &&
+          (vertexEditId === selHit.id || (selection.length === 1 && selection[0] === selHit.id))
+        ) {
+          if (insertNodeAt(selHit, p)) return;
+        }
+      }
+      const hit = hitMarkup(p, !e.shiftKey && !e.altKey);
       if (hit) {
         const visible = (x: Markup) => x.page === pageIndex && layerVisible(doc, x.layer);
-        // Shift+click on the selected polygon-type markup inserts a node on its edge
-        if (
-          e.shiftKey &&
-          !e.altKey &&
-          !hit.locked &&
-          VERTEX_EDIT_TYPES.includes(hit.type) &&
-          (vertexEditId === hit.id || (selection.length === 1 && selection[0] === hit.id))
-        ) {
-          if (insertNodeAt(hit, p)) return;
-        }
         // A group behaves as one object: a plain click selects the whole group,
         // while Alt/Option+click picks the individual markup underneath it.
         // Keeping an existing selection when pressing on one of its members lets
@@ -2773,11 +2782,11 @@ function PageViewImpl({
       return;
     }
 
-    // Cloud / Cloud+ supports both box drag and polygon click in one gesture:
-    // press-drag-release draws a rectangular cloud immediately; click-release
-    // without dragging starts a multi-point polygon cloud (clicking the start
-    // point, double-clicking, or pressing Enter finishes it).
-    if (tool === "cloud" || tool === "cloudplus") {
+    // Cloud / Cloud+ / Area / Volume support both box drag and polygon click in
+    // one gesture: press-hold-drag draws a rectangle immediately on release;
+    // click-release without dragging starts a multi-point polygon (clicking the
+    // start point, double-clicking, or pressing Enter finishes it).
+    if (tool === "cloud" || tool === "cloudplus" || tool === "measure-area" || tool === "measure-volume") {
       const cur = gestureRef.current;
       if (cur && cur.kind === "multipoint" && cur.draftPoints && cur.draftPoints.length > 0) {
         const startPt = cur.draftPoints[0];
@@ -3108,6 +3117,16 @@ function PageViewImpl({
         const last = g.draftPoints[g.draftPoints.length - 1];
         const ppu = sketchPpu(doc.calibrations, pageIndex, g.draftPoints[0]);
         setStatus(formatSketchDraftStatus(tool, last, g.cur, ppu, resolveSketchUnit(sketchUnit, prefs), prefs.precision));
+      } else if (g.kind === "draw" && g.dragged && (tool === "measure-area" || tool === "measure-volume")) {
+        const cal = calibrationAt(doc.calibrations, pageIndex, g.start);
+        const wIn = segmentToRealInches(g.start, { x: g.cur.x, y: g.start.y }, cal);
+        const hIn = segmentToRealInches(g.start, { x: g.start.x, y: g.cur.y }, cal);
+        const areaText = cal
+          ? formatArea(wIn * hIn, prefs)
+          : `${Math.round(Math.abs(g.cur.x - g.start.x) * Math.abs(g.cur.y - g.start.y))} pt²`;
+        setStatus(
+          `${tool === "measure-volume" ? "Volume" : "Area"} box: ${formatLength(wIn, prefs, cal)} × ${formatLength(hIn, prefs, cal)} = ${areaText} · release to place (Shift for square)`,
+        );
       }
     }
     setGesture({ ...g });
@@ -3427,9 +3446,9 @@ function PageViewImpl({
         });
         return;
       }
-      if (t === "cloud" || t === "cloudplus") {
-        // Click without dragging past CLICK_SLOP_PX: start a polygon cloud at
-        // that point. A real drag creates a rectangular cloud immediately (and
+      if (t === "cloud" || t === "cloudplus" || t === "measure-area" || t === "measure-volume") {
+        // Click without dragging past CLICK_SLOP_PX: start a polygon at that
+        // point. A real press-hold-drag creates a rectangle immediately (and
         // dragging out then back to zero size cancels cleanly).
         if (!g.dragged && !travelled(g, e)) {
           if (e.type !== "pointercancel") {
@@ -3523,11 +3542,12 @@ function PageViewImpl({
     if (g && g.kind === "multipoint") {
       // remove duplicate click point then finish
       if (g.draftPoints && g.draftPoints.length > 1) g.draftPoints = g.draftPoints.slice(0, -1);
+      lastPolyCloseRef.current = { at: performance.now(), pt: toPoint(e as unknown as React.PointerEvent) };
       finishDraft(g);
       return;
     }
     const p = toPoint(e as unknown as React.PointerEvent);
-    const hit = hitMarkup(p);
+    const hit = hitMarkup(p, true);
     if (!hit) {
       setVertexEditId(null);
       return;
@@ -3625,7 +3645,7 @@ function PageViewImpl({
 
   const showContextMenu = (clientX: number, clientY: number, p: Point, shiftKey: boolean, altKey = false) => {
     const e = { clientX, clientY, shiftKey };
-    const hit = hitMarkup(p);
+    const hit = hitMarkup(p, !altKey);
     const store = useDocStore.getState();
     const cm = useContextMenu.getState();
     // Shift+right-click removes the nearest node of a polygon-type markup
@@ -3805,10 +3825,10 @@ function PageViewImpl({
       {
         label: "Order",
         submenu: [
-          { label: "Bring to Front", onClick: () => store.reorderSelection("front") },
-          { label: "Bring Forward", onClick: () => store.reorderSelection("forward") },
-          { label: "Send Backward", onClick: () => store.reorderSelection("backward") },
-          { label: "Send to Back", onClick: () => store.reorderSelection("back") },
+          { label: "Bring to Front", shortcut: "Ctrl+Shift+]", onClick: () => store.reorderSelection("front") },
+          { label: "Bring Forward", shortcut: "Ctrl+]", onClick: () => store.reorderSelection("forward") },
+          { label: "Send Backward", shortcut: "Ctrl+[", onClick: () => store.reorderSelection("backward") },
+          { label: "Send to Back", shortcut: "Ctrl+Shift+[", onClick: () => store.reorderSelection("back") },
         ],
       },
       { label: allLocked ? "Unlock" : "Lock", onClick: () => store.updateMarkups(doc.id, targets, (x) => ({ ...x, locked: !allLocked })) },
@@ -4190,6 +4210,8 @@ function PageViewImpl({
       (DRAG_BOX_TYPES.includes(tool as MarkupType) ||
         tool === "cloud" ||
         tool === "cloudplus" ||
+        tool === "measure-area" ||
+        tool === "measure-volume" ||
         tool === "viewport" ||
         CONTENT_REGION_TOOLS.includes(tool))) ||
     (g.kind === "multipoint" && sketchMode && (tool === "rectangle" || tool === "ellipse"));
@@ -4454,7 +4476,7 @@ function PageViewImpl({
       // imageData until release, so neither previews via MarkupSvg.
       if (CONTENT_REGION_TOOLS.includes(tool) || tool === "viewport" || tool === "image") return null;
       const t = tool as MarkupType;
-      if (t === "cloud" || t === "cloudplus") {
+      if (t === "cloud" || t === "cloudplus" || t === "measure-area" || t === "measure-volume") {
         if (!gesture.dragged) return null;
         return previewMarkup(t, pageIndex, boxPolygon(gesture.start, gesture.cur), d);
       }
