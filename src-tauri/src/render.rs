@@ -69,7 +69,8 @@ use crate::render_pool::{open_lazy_file_doc, LazyFileBacking, SharedDoc, WorkerC
 use crate::render_query::{
     automark_regions_doc, batch_link_scan_doc, encode_rgba_jpeg, extract_doc_info, extract_doc_info_fast,
     extract_doc_info_parts, extract_page_box, extract_page_links, extract_page_text_boxes, page_text_char_counts_doc,
-    read_bookmarks, render_file_preview_rgba, render_snapshot_preview_rgba, rewrite_ocg_visibility, search_document_ex,
+    read_bookmarks, render_file_preview_rgba, render_snapshot_preview_rgba, rewrite_ocg_visibility,
+    search_document_pages,
     NativeBatchLinkMatch, NativeBatchLinkTarget, NativeBookmark, NativeDocInfo, NativeLinkBox, NativeOcg,
     NativePageBox, NativeRect, NativeSearchHit, NativeTextBox,
 };
@@ -289,6 +290,7 @@ enum ControlJob {
     },
     SearchDoc {
         key: String,
+        page_filter: Option<u32>,
         query: String,
         case_sensitive: bool,
         whole_word: bool,
@@ -1003,10 +1005,34 @@ pub fn search_doc_blocking_ex(
     let (tx, rx) = mpsc::channel();
     mailbox()?.push_control(ControlJob::SearchDoc {
         key,
+        page_filter: None,
         query,
         case_sensitive,
         whole_word,
         regex_mode,
+        max_hits,
+        reply: tx,
+    })?;
+    recv(rx)
+}
+
+/// Search a single 0-based page natively in PDFium (exact char-box coordinates
+/// across all rotations and CropBoxes, never starved by earlier pages).
+pub fn search_page_blocking(
+    key: String,
+    page: u32,
+    query: String,
+    case_sensitive: bool,
+    max_hits: usize,
+) -> Result<Vec<NativeSearchHit>, String> {
+    let (tx, rx) = mpsc::channel();
+    mailbox()?.push_control(ControlJob::SearchDoc {
+        key,
+        page_filter: Some(page),
+        query,
+        case_sensitive,
+        whole_word: false,
+        regex_mode: false,
         max_hits,
         reply: tx,
     })?;
@@ -1582,18 +1608,43 @@ fn run(lib: Box<dyn PdfiumLibraryBindings>, mailbox: Arc<Mailbox>) {
             };
             let _ = reply.send(out);
         }
-        ControlJob::SearchDoc { key, query, case_sensitive, whole_word, regex_mode, max_hits, reply } => {
+        ControlJob::SearchDoc { key, page_filter, query, case_sensitive, whole_word, regex_mode, max_hits, reply } => {
             let out = match docs.get(&key) {
-                Some(doc) => Ok(search_document_ex(
-                    lib.as_ref(),
-                    doc.full.handle,
-                    doc.page_count,
-                    &query,
-                    case_sensitive,
-                    whole_word,
-                    regex_mode,
-                    max_hits,
-                )),
+                Some(doc) => {
+                    if let Some(p) = page_filter {
+                        if p >= doc.page_count {
+                            Err(format!(
+                                "page index {p} out of range (document has {} pages, 0..{})",
+                                doc.page_count,
+                                doc.page_count.saturating_sub(1)
+                            ))
+                        } else {
+                            Ok(search_document_pages(
+                                lib.as_ref(),
+                                doc.full.handle,
+                                doc.page_count,
+                                Some(p),
+                                &query,
+                                case_sensitive,
+                                whole_word,
+                                regex_mode,
+                                max_hits,
+                            ))
+                        }
+                    } else {
+                        Ok(search_document_pages(
+                            lib.as_ref(),
+                            doc.full.handle,
+                            doc.page_count,
+                            None,
+                            &query,
+                            case_sensitive,
+                            whole_word,
+                            regex_mode,
+                            max_hits,
+                        ))
+                    }
+                }
                 None => Err("document not open in the renderer".into()),
             };
             let _ = reply.send(out);

@@ -1,6 +1,6 @@
 [package]
 name = "foenixpdf"
-version = "0.2.29"
+version = "0.2.30"
 description = "foenixPDF - High-performance AEC PDF markup, measurement & collaboration editor"
 authors = ["foenixPDF"]
 edition = "2021"
@@ -57,6 +57,8 @@ p12-keystore = "0.2"
 rand_08 = { package = "rand", version = "0.8" }
 # Pure-Rust CCITT Group 3 / Group 4 fax decoder for scanned engineering drawings (color.rs / optimize.rs).
 fax = "0.2"
+# HTTPS client for the AI Agent sidebar's direct provider bridge (Google, Claude, OpenAI, Grok, OpenRouter, custom).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 
 # Windows and Linux will happily launch a second copy of the app for every file
 # double-clicked; macOS already routes those to the running bundle as an Apple

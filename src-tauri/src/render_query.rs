@@ -754,7 +754,241 @@ pub fn extract_page_links(
 
 // ------------------------------------------------------------------ Text boxes & Native full-doc search
 
+/// Map a character's PDFium text-to-user matrix (`FS_MATRIX`) into its
+/// normalized view-space baseline reading vector `(ux, uy)` after page `/Rotate`.
+/// The glyph's +x baseline advances along `(mat.a, mat.b)` in PDF user space.
+fn view_unit_from_pdf_matrix(mat: FS_MATRIX, rot: i32) -> Option<(f64, f64)> {
+    let dpx = mat.a as f64;
+    let dpy = mat.b as f64;
+    if !dpx.is_finite() || !dpy.is_finite() {
+        return None;
+    }
+    // Exact Jacobian of `pdf_pt_to_view(px, py, rot, bx)`:
+    //   0°:   ( dpx, -dpy)
+    //   90°:  ( dpy,  dpx)
+    //   180°: (-dpx,  dpy)
+    //   270°: (-dpy, -dpx)
+    let (dvx, dvy) = match rot.rem_euclid(360) {
+        90 => (dpy, dpx),
+        180 => (-dpx, dpy),
+        270 => (-dpy, -dpx),
+        _ => (dpx, -dpy),
+    };
+    let len = dvx.hypot(dvy);
+    if !len.is_finite() || len < 1e-6 {
+        return None;
+    }
+    Some((dvx / len, dvy / len))
+}
+
+fn default_view_unit_for_rot(rot: i32) -> (f64, f64) {
+    match rot.rem_euclid(360) {
+        90 => (0.0, 1.0),
+        180 => (-1.0, 0.0),
+        270 => (0.0, -1.0),
+        _ => (1.0, 0.0),
+    }
+}
+
+/// Project a view-space rectangle onto baseline axis `(ux, uy)` and its
+/// perpendicular `(-uy, ux)`, returning `(along_min, along_max, perp_min, perp_max)`.
+#[inline]
+fn project_rect(r: NativeRect, ux: f64, uy: f64) -> (f64, f64, f64, f64) {
+    let corners = [
+        (r.x, r.y),
+        (r.x + r.w, r.y),
+        (r.x, r.y + r.h),
+        (r.x + r.w, r.y + r.h),
+    ];
+    let mut a_min = f64::INFINITY;
+    let mut a_max = f64::NEG_INFINITY;
+    let mut p_min = f64::INFINITY;
+    let mut p_max = f64::NEG_INFINITY;
+    for (cx, cy) in corners {
+        let a = cx * ux + cy * uy;
+        let p = -cx * uy + cy * ux;
+        a_min = a_min.min(a);
+        a_max = a_max.max(a);
+        p_min = p_min.min(p);
+        p_max = p_max.max(p);
+    }
+    (a_min, a_max, p_min, p_max)
+}
+
+#[inline]
+fn cross_axis_span(r: NativeRect, ux: f64, uy: f64) -> f64 {
+    if ux.abs() > 0.98 {
+        r.h
+    } else if uy.abs() > 0.98 {
+        r.w
+    } else {
+        // Diagonal AABB: min(w, h) tracks em-height rather than inflating by sqrt(2)
+        r.w.min(r.h).max(r.w.max(r.h) * 0.5)
+    }
+}
+
+struct ActiveTextRun {
+    text: String,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    ux: f64,
+    uy: f64,
+    line_h: f64,
+    origin: Option<(f64, f64)>,
+    prev_origin: Option<(f64, f64)>,
+    prev_a1: f64,
+    cross_mid: f64,
+    char_x: Vec<f64>, // absolute x starts/ends for Right-reading runs; relativised on flush
+    pending_ws_char_x_from: Option<usize>,
+}
+
+impl ActiveTextRun {
+    fn new() -> Self {
+        Self {
+            text: String::new(),
+            x0: f64::INFINITY,
+            y0: f64::INFINITY,
+            x1: f64::NEG_INFINITY,
+            y1: f64::NEG_INFINITY,
+            ux: 1.0,
+            uy: 0.0,
+            line_h: 0.0,
+            origin: None,
+            prev_origin: None,
+            prev_a1: 0.0,
+            cross_mid: 0.0,
+            char_x: Vec::new(),
+            pending_ws_char_x_from: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.text.clear();
+        self.x0 = f64::INFINITY;
+        self.y0 = f64::INFINITY;
+        self.x1 = f64::NEG_INFINITY;
+        self.y1 = f64::NEG_INFINITY;
+        self.ux = 1.0;
+        self.uy = 0.0;
+        self.line_h = 0.0;
+        self.origin = None;
+        self.prev_origin = None;
+        self.prev_a1 = 0.0;
+        self.cross_mid = 0.0;
+        self.char_x.clear();
+        self.pending_ws_char_x_from = None;
+    }
+
+    fn is_right(&self) -> bool {
+        self.ux > 0.98 && self.uy.abs() < 0.2
+    }
+
+    fn flush_into(&mut self, out: &mut Vec<NativeTextBox>) {
+        // Trim trailing whitespace (PDFium often inserts a synthetic space before a line break)
+        // so it never inflates the bounding box or leaves stray trailing spaces.
+        while let Some(last) = self.text.chars().next_back() {
+            if !last.is_whitespace() {
+                break;
+            }
+            self.text.pop();
+            let u16s = last.len_utf16();
+            for _ in 0..u16s {
+                if self.char_x.len() > 1 {
+                    self.char_x.pop();
+                }
+            }
+        }
+        if self.text.is_empty() || !self.x0.is_finite() {
+            self.reset();
+            return;
+        }
+        let w = (self.x1 - self.x0).max(1.0);
+        let h = (self.y1 - self.y0).max(1.0);
+        let text = std::mem::take(&mut self.text);
+        let char_x = if self.is_right() && self.char_x.len() == text.encode_utf16().count() + 1 {
+            let mut cx = Vec::with_capacity(self.char_x.len());
+            for &ax in &self.char_x {
+                cx.push((ax - self.x0).clamp(0.0, w));
+            }
+            cx
+        } else {
+            let n = text.encode_utf16().count();
+            let mut cx = Vec::with_capacity(n + 1);
+            for k in 0..=n {
+                cx.push(if n == 0 { 0.0 } else { w * (k as f64) / (n as f64) });
+            }
+            cx
+        };
+        out.push(NativeTextBox {
+            text,
+            x: self.x0,
+            y: self.y0,
+            w,
+            h,
+            char_x,
+        });
+        self.reset();
+    }
+
+    fn same_line(
+        &self,
+        rect: NativeRect,
+        loose_rect: NativeRect,
+        char_dir: Option<(f64, f64)>,
+        char_origin: Option<(f64, f64)>,
+        char_line_h: f64,
+    ) -> bool {
+        if let Some((cx, cy)) = char_dir {
+            if cx * self.ux + cy * self.uy < 0.94 {
+                return false;
+            }
+        }
+        let max_h = self.line_h.max(char_line_h).max(4.0);
+        let min_h = self.line_h.min(char_line_h).max(2.0);
+        if max_h > min_h * 2.4 {
+            return false;
+        }
+
+        // Cross-axis (perpendicular to baseline) alignment:
+        // Prefer exact PDFium baseline origins so punctuation (' - . " _) on the
+        // same baseline always has ~0 perp error and never shatters a run.
+        let perp_ok = match (self.origin, char_origin) {
+            (Some((rox, roy)), Some((ox, oy))) => {
+                let perp = ((ox - rox) * (-self.uy) + (oy - roy) * self.ux).abs();
+                perp <= max_h * 0.55
+            }
+            _ => {
+                let (_, _, p0, p1) = project_rect(loose_rect, self.ux, self.uy);
+                ((p0 + p1) * 0.5 - self.cross_mid).abs() <= max_h * 0.65
+            }
+        };
+        if !perp_ok {
+            return false;
+        }
+
+        // Along-axis (reading direction) continuity:
+        // Axis-aligned runs compare tight glyph gaps; diagonal runs compare
+        // baseline-origin steps (AABB projections inflate diagonally by sqrt(2)).
+        let axis_aligned = self.ux.abs() > 0.98 || self.uy.abs() > 0.98;
+        if axis_aligned {
+            let (cur_a0, _, _, _) = project_rect(rect, self.ux, self.uy);
+            let gap = cur_a0 - self.prev_a1;
+            gap >= -max_h * 0.5 && gap <= max_h * 2.5
+        } else if let (Some((pox, poy)), Some((ox, oy))) = (self.prev_origin, char_origin) {
+            let step = (ox - pox) * self.ux + (oy - poy) * self.uy;
+            step >= -max_h * 0.25 && step <= max_h * 2.8
+        } else {
+            let (cur_a0, _, _, _) = project_rect(rect, self.ux, self.uy);
+            let gap = cur_a0 - self.prev_a1;
+            gap >= -max_h * 0.9 && gap <= max_h * 2.5
+        }
+    }
+}
+
 /// Extract text runs with exact per-character x offsets in view space (points, scale 1).
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn extract_page_text_boxes(
     lib: &dyn PdfiumLibraryBindings,
     doc: FPDF_DOCUMENT,
@@ -768,103 +1002,163 @@ pub fn extract_page_text_boxes(
     }
     let count = unsafe { lib.FPDFText_CountChars(tp) }.max(0) as usize;
     let mut out = Vec::new();
-
-    // Group characters on the same horizontal/vertical baseline into runs.
-    let mut run_str = String::new();
-    let mut run_x0 = 0.0f64;
-    let mut run_y0 = 0.0f64;
-    let mut run_x1 = 0.0f64;
-    let mut run_y1 = 0.0f64;
-    let mut run_char_x: Vec<f64> = Vec::new(); // absolute x starts/ends; relativised on flush
-    let mut prev_rect: Option<NativeRect> = None;
-
-    let flush = |run_str: &mut String,
-                 run_char_x: &mut Vec<f64>,
-                 run_x0: f64,
-                 run_y0: f64,
-                 run_x1: f64,
-                 run_y1: f64,
-                 out: &mut Vec<NativeTextBox>| {
-        if run_str.is_empty() {
-            return;
-        }
-        let w = (run_x1 - run_x0).max(1.0);
-        let h = (run_y1 - run_y0).max(1.0);
-        let mut char_x = Vec::with_capacity(run_char_x.len());
-        for &ax in run_char_x.iter() {
-            char_x.push((ax - run_x0).clamp(0.0, w));
-        }
-        out.push(NativeTextBox {
-            text: std::mem::take(run_str),
-            x: run_x0,
-            y: run_y0,
-            w,
-            h,
-            char_x,
-        });
-        run_char_x.clear();
-    };
+    let mut run = ActiveTextRun::new();
 
     for i in 0..count {
         let u = unsafe { lib.FPDFText_GetUnicode(tp, i as i32) };
         let Some(ch) = char::from_u32(u) else { continue };
         if ch == '\r' || ch == '\n' || ch == '\0' {
-            flush(&mut run_str, &mut run_char_x, run_x0, run_y0, run_x1, run_y1, &mut out);
-            prev_rect = None;
+            run.flush_into(&mut out);
             continue;
         }
+
+        let is_ws = ch.is_whitespace();
+        if is_ws {
+            if run.text.is_empty() {
+                continue;
+            }
+            // Tentatively append whitespace without mutating bbox, baseline anchor,
+            // or prev glyph position — if the next real glyph breaks to a new line
+            // or column, `flush_into` trims trailing whitespace cleanly.
+            if run.pending_ws_char_x_from.is_none() {
+                run.pending_ws_char_x_from = Some(run.char_x.len());
+            }
+            let (mut l, mut r, mut b, mut t) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            let has_box = unsafe { lib.FPDFText_GetCharBox(tp, i as i32, &mut l, &mut r, &mut b, &mut t) != 0 };
+            let prev_x = run.char_x.last().copied().unwrap_or(run.x1);
+            let ws_end_x = if has_box && run.is_right() {
+                let raw = pdf_rect_to_view(l, b, r, t, rot, bx);
+                if raw.w >= 0.05 && (raw.x - prev_x).abs() <= run.line_h.max(4.0) * 3.0 {
+                    raw.x + raw.w
+                } else {
+                    prev_x + (run.line_h * 0.35).max(1.0)
+                }
+            } else {
+                prev_x + (run.line_h * 0.35).max(1.0)
+            };
+            run.text.push(ch);
+            for _ in 0..ch.len_utf16() {
+                run.char_x.push(ws_end_x);
+            }
+            continue;
+        }
+
         let (mut l, mut r, mut b, mut t) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let has_box = unsafe { lib.FPDFText_GetCharBox(tp, i as i32, &mut l, &mut r, &mut b, &mut t) != 0 };
-        let rect = if has_box {
-            pdf_rect_to_view(l, b, r, t, rot, bx)
-        } else if let Some(pr) = prev_rect {
-            // Whitespace characters often report an empty box in PDFium; advance by ~0.35em.
-            NativeRect {
-                x: pr.x + pr.w,
-                y: pr.y,
-                w: (pr.h * 0.35).max(1.0),
-                h: pr.h,
-            }
-        } else {
+        if !has_box {
             continue;
+        }
+        let rect = pdf_rect_to_view(l, b, r, t, rot, bx);
+
+        let is_generated = unsafe { lib.FPDFText_IsGenerated(tp, i as i32) == 1 };
+        let mut mat = FS_MATRIX { a: 0.0, b: 0.0, c: 0.0, d: 0.0, e: 0.0, f: 0.0 };
+        let has_mat = !is_generated && unsafe { lib.FPDFText_GetMatrix(tp, i as i32, &mut mat) != 0 };
+        let char_dir = if has_mat {
+            view_unit_from_pdf_matrix(mat, rot)
+        } else {
+            None
+        };
+        let eff_dir = char_dir.unwrap_or_else(|| {
+            if !run.text.is_empty() {
+                (run.ux, run.uy)
+            } else {
+                default_view_unit_for_rot(rot)
+            }
+        });
+
+        let mut opx = 0.0f64;
+        let mut opy = 0.0f64;
+        let char_origin = if !is_generated
+            && unsafe { lib.FPDFText_GetCharOrigin(tp, i as i32, &mut opx, &mut opy) != 0 }
+            && opx.is_finite()
+            && opy.is_finite()
+        {
+            Some(pdf_pt_to_view(opx, opy, rot, bx))
+        } else {
+            None
         };
 
-        let same_line = if let Some(pr) = prev_rect {
-            let line_h = pr.h.max(rect.h).max(4.0);
-            let dy = ((rect.y + rect.h * 0.5) - (pr.y + pr.h * 0.5)).abs();
-            let gap = rect.x - (pr.x + pr.w);
-            dy <= line_h * 0.65 && gap >= -line_h * 0.5 && gap <= line_h * 3.0
+        let mut loose = FS_RECTF { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 };
+        let loose_rect = if !is_generated
+            && unsafe { lib.FPDFText_GetLooseCharBox(tp, i as i32, &mut loose) != 0 }
+            && loose.left.is_finite()
+            && loose.right.is_finite()
+            && loose.bottom.is_finite()
+            && loose.top.is_finite()
+        {
+            let lr = pdf_rect_to_view(
+                loose.left as f64,
+                loose.bottom as f64,
+                loose.right as f64,
+                loose.top as f64,
+                rot,
+                bx,
+            );
+            if lr.w > 0.05 || lr.h > 0.05 { lr } else { rect }
         } else {
-            false
+            rect
         };
+        let char_line_h = cross_axis_span(loose_rect, eff_dir.0, eff_dir.1)
+            .max(cross_axis_span(rect, eff_dir.0, eff_dir.1))
+            .max(4.0);
 
-        if !same_line && !run_str.is_empty() {
-            flush(&mut run_str, &mut run_char_x, run_x0, run_y0, run_x1, run_y1, &mut out);
+        let continues = !run.text.is_empty()
+            && run.same_line(rect, loose_rect, char_dir, char_origin, char_line_h);
+        if !continues && !run.text.is_empty() {
+            run.flush_into(&mut out);
         }
 
-        if run_str.is_empty() {
-            run_x0 = rect.x;
-            run_y0 = rect.y;
-            run_x1 = rect.x + rect.w;
-            run_y1 = rect.y + rect.h;
-            run_char_x.push(rect.x);
+        if run.text.is_empty() {
+            let (ux, uy) = char_dir.unwrap_or_else(|| default_view_unit_for_rot(rot));
+            let (_, a1, _, _) = project_rect(rect, ux, uy);
+            let (_, _, p0, p1) = project_rect(loose_rect, ux, uy);
+            run.x0 = rect.x;
+            run.y0 = rect.y;
+            run.x1 = rect.x + rect.w;
+            run.y1 = rect.y + rect.h;
+            run.ux = ux;
+            run.uy = uy;
+            run.line_h = char_line_h;
+            run.origin = char_origin;
+            run.prev_origin = char_origin;
+            run.prev_a1 = a1;
+            run.cross_mid = (p0 + p1) * 0.5;
+            run.char_x.push(rect.x);
         } else {
-            run_x0 = run_x0.min(rect.x);
-            run_y0 = run_y0.min(rect.y);
-            run_x1 = run_x1.max(rect.x + rect.w);
-            run_y1 = run_y1.max(rect.y + rect.h);
+            // If synthetic whitespace preceded this glyph on a Right-reading run,
+            // snap the whitespace's end offset to this glyph's exact left edge.
+            if let Some(ws_idx) = run.pending_ws_char_x_from.take() {
+                if run.is_right() && ws_idx < run.char_x.len() {
+                    let ws_start = run.char_x.get(ws_idx.saturating_sub(1)).copied().unwrap_or(rect.x);
+                    let count_ws = run.char_x.len() - ws_idx;
+                    for (k, slot) in run.char_x[ws_idx..].iter_mut().enumerate() {
+                        *slot = ws_start + (rect.x - ws_start) * ((k + 1) as f64) / (count_ws as f64);
+                    }
+                }
+            }
+            let (_, a1, _, _) = project_rect(rect, run.ux, run.uy);
+            run.x0 = run.x0.min(rect.x);
+            run.y0 = run.y0.min(rect.y);
+            run.x1 = run.x1.max(rect.x + rect.w);
+            run.y1 = run.y1.max(rect.y + rect.h);
+            run.line_h = run.line_h.max(char_line_h);
+            if run.origin.is_none() {
+                run.origin = char_origin;
+            }
+            if char_origin.is_some() {
+                run.prev_origin = char_origin;
+            }
+            run.prev_a1 = a1;
         }
 
-        let utf16_len = ch.len_utf16();
-        run_str.push(ch);
+        run.text.push(ch);
         let end_x = rect.x + rect.w;
-        for _ in 0..utf16_len {
-            run_char_x.push(end_x);
+        for _ in 0..ch.len_utf16() {
+            run.char_x.push(end_x);
         }
-        prev_rect = Some(rect);
     }
 
-    flush(&mut run_str, &mut run_char_x, run_x0, run_y0, run_x1, run_y1, &mut out);
+    run.flush_into(&mut out);
     unsafe { lib.FPDFText_ClosePage(tp) };
     out
 }
@@ -900,6 +1194,31 @@ pub fn search_document_ex(
     regex_mode: bool,
     max_hits: usize,
 ) -> Vec<NativeSearchHit> {
+    search_document_pages(
+        lib,
+        doc,
+        num_pages,
+        None,
+        query,
+        case_sensitive,
+        whole_word,
+        regex_mode,
+        max_hits,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+pub fn search_document_pages(
+    lib: &dyn PdfiumLibraryBindings,
+    doc: FPDF_DOCUMENT,
+    num_pages: u32,
+    page_filter: Option<u32>,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex_mode: bool,
+    max_hits: usize,
+) -> Vec<NativeSearchHit> {
     let q = query.trim();
     if q.is_empty() || max_hits == 0 {
         return Vec::new();
@@ -927,8 +1246,14 @@ pub fn search_document_ex(
         return Vec::new();
     }
 
+    let page_range = match page_filter {
+        Some(p) if p < num_pages => (p as i32)..(p as i32 + 1),
+        Some(_) => return Vec::new(),
+        None => 0..(num_pages as i32),
+    };
+
     let mut hits = Vec::new();
-    for pi in 0..num_pages as i32 {
+    for pi in page_range {
         if hits.len() >= max_hits {
             break;
         }
@@ -1610,6 +1935,184 @@ mod tests {
         let idx = (200 * sw as usize + 150) * 4;
         assert_eq!(srgba[idx + 3], 255, "snapshot drawn rect must be opaque");
         assert_eq!(srgba[idx], 0, "snapshot drawn rect must be black");
+
+        render::close_blocking(key);
+    }
+
+    /// Build a 6-page test PDF covering all 4 `/Rotate` values (0/90/180/270),
+    /// AutoCAD-style content-rotated text on rotated sheets, CropBox + Rotate,
+    /// and a vertical column of single-digit upright numbers on a 0° page.
+    fn make_rotated_text_pdf() -> Vec<u8> {
+        use lopdf::{dictionary, Stream};
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let res_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+
+        let specs: Vec<(i64, Option<[i64; 4]>, &str)> = vec![
+            // Page 0: rot 0, two lines + AEC punctuation + 45° diagonal + vertical column of single upright digits
+            (
+                0,
+                None,
+                "BT /F1 12 Tf 40 500 Td (HELLO WORLD ZERO) Tj 0 -24 Td (SECOND LINE HERE) Tj ET\n\
+                 BT /F1 12 Tf 40 430 Td (12'-6\" TYP. WALL) Tj 0 -24 Td (A_1 / B_2) Tj ET\n\
+                 BT /F1 12 Tf 40 370 Td (NOTE: \"VERIFY.\") Tj ET\n\
+                 BT /F1 12 Tf 0.707 0.707 -0.707 0.707 80 120 Tm (DIAGONAL 45 LABEL) Tj ET\n\
+                 BT /F1 10 Tf 300 400 Td (1) Tj 0 -14 Td (2) Tj 0 -14 Td (3) Tj ET\n",
+            ),
+            // Page 1: rot 90, standard horizontal PDF text (reads top-to-bottom in view space)
+            //         PLUS AutoCAD-style 90deg-CCW text (reads left-to-right in view space!)
+            //         PLUS AEC punctuation + 45° diagonal label
+            (
+                90,
+                None,
+                "BT /F1 12 Tf 40 500 Td (ROTATED NINETY DEGREES) Tj 0 -24 Td (NEXT LINE NINETY) Tj ET\n\
+                 BT /F1 12 Tf 40 430 Td (12'-6\" ROT90) Tj 0 -24 Td (A_1 / B_2) Tj ET\n\
+                 BT /F1 12 Tf 0 1 -1 0 180 80 Tm (UPRIGHT CAD LABEL) Tj ET\n\
+                 BT /F1 12 Tf 0.707 0.707 -0.707 0.707 260 120 Tm (DIAGONAL 90 LABEL) Tj ET\n",
+            ),
+            // Page 2: rot 180, standard horizontal PDF text (reads right-to-left in view space)
+            (
+                180,
+                None,
+                "BT /F1 12 Tf 40 500 Td (ROTATED ONE EIGHTY) Tj 0 -24 Td (SECOND LINE 180) Tj ET\n\
+                 BT /F1 12 Tf 40 430 Td (12'-6\" ROT180) Tj ET\n",
+            ),
+            // Page 3: rot 270, standard horizontal PDF text (reads bottom-to-top in view space)
+            //         PLUS AutoCAD-style 270deg-CCW text (reads left-to-right in view space!)
+            (
+                270,
+                None,
+                "BT /F1 12 Tf 40 500 Td (ROTATED TWO SEVENTY) Tj 0 -24 Td (SECOND LINE 270) Tj ET\n\
+                 BT /F1 12 Tf 40 430 Td (12'-6\" ROT270) Tj ET\n\
+                 BT /F1 12 Tf 0 -1 1 0 180 520 Tm (UPRIGHT CAD 270) Tj ET\n",
+            ),
+            // Page 4: rot 90 + non-zero CropBox [50, 60, 450, 560]
+            (
+                90,
+                Some([50, 60, 450, 560]),
+                "BT /F1 12 Tf 100 400 Td (CROPPED ROT90 TEXT) Tj ET\n",
+            ),
+        ];
+
+        let mut kids = Vec::new();
+        for (rot, crop, stream_str) in specs {
+            let content_id = doc.add_object(Stream::new(dictionary! {}, stream_str.as_bytes().to_vec()));
+            let mut pd = dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 500.into(), 600.into()],
+                "Rotate" => rot,
+                "Resources" => res_id,
+                "Contents" => content_id,
+            };
+            if let Some([x0, y0, x1, y1]) = crop {
+                pd.set("CropBox", vec![x0.into(), y0.into(), x1.into(), y1.into()]);
+            }
+            kids.push(Object::Reference(doc.add_object(pd)));
+        }
+
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids.clone(),
+                "Count" => kids.len() as i64,
+            }),
+        );
+        let cat_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", cat_id);
+        doc_to_bytes(&mut doc).unwrap()
+    }
+
+    #[test]
+    fn rotated_pages_coalesce_text_runs_with_accurate_merged_bboxes() {
+        render::init(None);
+        let bytes = make_rotated_text_pdf();
+        let key = "rq_rot_text_test".to_string();
+        let n = render::open_blocking(key.clone(), bytes).expect("PDFium open");
+        assert_eq!(n, 5);
+
+        let check_phrase = |page: i32, expected: &str| {
+            let boxes = render::page_text_boxes_blocking(key.clone(), page).expect("text boxes");
+            for b in &boxes {
+                assert_eq!(
+                    b.char_x.len(),
+                    b.text.encode_utf16().count() + 1,
+                    "char_x invariant failed on p.{page}: {b:?}"
+                );
+            }
+            let matched = boxes
+                .iter()
+                .find(|b| b.text.trim() == expected)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "p.{page}: expected coalesced run {expected:?}, got boxes: {:?}",
+                        boxes.iter().map(|b| (&b.text, b.x, b.y, b.w, b.h)).collect::<Vec<_>>()
+                    )
+                });
+            // Compare merged run bbox against native PDFium per-char search bbox (within 2pt)
+            let hits = render::search_page_blocking(key.clone(), page as u32, expected.into(), true, 5)
+                .expect("search");
+            assert_eq!(hits.len(), 1, "p.{page}: search hit for {expected:?}");
+            let hr = hits[0].rect;
+            assert!(
+                (matched.x - hr.x).abs() < 2.5
+                    && (matched.y - hr.y).abs() < 2.5
+                    && (matched.w - hr.w).abs() < 3.0
+                    && (matched.h - hr.h).abs() < 3.0,
+                "p.{page} {expected:?} bbox mismatch: box=({:.1},{:.1},{:.1}x{:.1}) vs search=({:.1},{:.1},{:.1}x{:.1})",
+                matched.x, matched.y, matched.w, matched.h, hr.x, hr.y, hr.w, hr.h
+            );
+        };
+
+        // 0° page: coalesced lines, AEC punctuation, 45° diagonal, AND stacked digits stay separate
+        check_phrase(0, "HELLO WORLD ZERO");
+        check_phrase(0, "SECOND LINE HERE");
+        check_phrase(0, "12\u{2019}-6\" TYP. WALL");
+        check_phrase(0, "A_1 / B_2");
+        check_phrase(0, "NOTE: \"VERIFY.\"");
+        check_phrase(0, "DIAGONAL 45 LABEL");
+        let boxes0 = render::page_text_boxes_blocking(key.clone(), 0).unwrap();
+        assert!(
+            !boxes0.iter().any(|b| b.text.contains("123")),
+            "vertical stack of upright digits must not merge into 123: {boxes0:?}"
+        );
+        assert!(boxes0.iter().any(|b| b.text.trim() == "1"));
+        assert!(boxes0.iter().any(|b| b.text.trim() == "2"));
+        assert!(boxes0.iter().any(|b| b.text.trim() == "3"));
+
+        // 90° page: top-to-bottom PDF text, upright CAD text, AEC punctuation, and 45° diagonal
+        check_phrase(1, "ROTATED NINETY DEGREES");
+        check_phrase(1, "NEXT LINE NINETY");
+        check_phrase(1, "12\u{2019}-6\" ROT90");
+        check_phrase(1, "A_1 / B_2");
+        check_phrase(1, "UPRIGHT CAD LABEL");
+        check_phrase(1, "DIAGONAL 90 LABEL");
+
+        // 180° page: right-to-left horizontal-PDF text + punctuation coalesce cleanly
+        check_phrase(2, "ROTATED ONE EIGHTY");
+        check_phrase(2, "SECOND LINE 180");
+        check_phrase(2, "12\u{2019}-6\" ROT180");
+
+        // 270° page: bottom-to-top PDF text, upright CAD text, and punctuation coalesce cleanly
+        check_phrase(3, "ROTATED TWO SEVENTY");
+        check_phrase(3, "SECOND LINE 270");
+        check_phrase(3, "12\u{2019}-6\" ROT270");
+        check_phrase(3, "UPRIGHT CAD 270");
+
+        // 90° + non-zero CropBox: exact cropped view-space coords & coalescing
+        check_phrase(4, "CROPPED ROT90 TEXT");
 
         render::close_blocking(key);
     }

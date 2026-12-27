@@ -481,6 +481,7 @@ function MenuDropdown({ label, onClose }: { label: string; onClose: () => void }
         { label: "Drawing Sets Panel", action: () => app.setSidebar(true, "sets") },
         { label: "Forms, Signatures & 3D Panel", action: () => app.setSidebar(true, "forms") },
         { label: "Studio Collaboration Panel", action: () => app.setSidebar(true, "studio") },
+        { label: "AI Agent Panel", action: () => app.setSidebar(true, "agent") },
         { label: "Markups List", shortcut: "Ctrl+M", action: () => app.setMarkupsOpen(true) },
         { label: "Search & VisualSearch", shortcut: "Ctrl+F", action: () => app.setSidebar(true, "search") },
       ],

@@ -1434,6 +1434,185 @@ export async function localApiStatus(): Promise<{ running: boolean; url?: string
   return invoke("local_api_status");
 }
 
+// ---- AI Agent Bridge (Direct API Providers, Local Subscription CLIs, MCP & Skills) ----
+
+export interface AgentImagePart {
+  mimeType: string;
+  dataBase64: string;
+}
+
+export interface AgentToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  thoughtSignature?: string;
+}
+
+export interface AgentTurnMessage {
+  role: "user" | "assistant" | "tool";
+  text: string;
+  images?: AgentImagePart[];
+  toolCalls?: AgentToolCall[];
+  toolCallId?: string;
+  toolName?: string;
+}
+
+export interface AgentProviderConfig {
+  provider: "google" | "anthropic" | "openai" | "grok" | "openrouter" | "custom";
+  apiKey: string;
+  baseUrl?: string;
+  model: string;
+}
+
+export interface AgentLlmResponse {
+  text: string;
+  toolCalls: AgentToolCall[];
+  stopReason?: string;
+}
+
+export interface DetectedCli {
+  id: string;
+  label: string;
+  subscriptionHint: string;
+  binaryName: string;
+  detectedPath: string | null;
+  available: boolean;
+  supportsMcp: boolean;
+}
+
+export interface AgentGuideInfo {
+  guide: string;
+  tools: { name: string; description: string; inputSchema: Record<string, unknown> }[];
+  exePath: string;
+  mcpConfig: Record<string, unknown>;
+}
+
+export interface AgentRenderResult {
+  page: number;
+  pageNumber: number;
+  mimeType: string;
+  imageWidthPx: number;
+  imageHeightPx: number;
+  pageSizePt: { w: number; h: number };
+  regionPt: { x: number; y: number; w: number; h: number };
+  scalePxPerPt: number;
+  grid: boolean;
+  imageBase64: string;
+}
+
+export async function agentRenderOpenPage(opts: {
+  renderKey: string;
+  page: number;
+  rect?: { x: number; y: number; w: number; h: number };
+  maxDim?: number;
+  grid?: boolean;
+  format?: "png" | "jpeg";
+}): Promise<AgentRenderResult> {
+  return invoke("agent_render_open_page", opts);
+}
+
+export async function agentOpenPageText(opts: {
+  renderKey: string;
+  page: number;
+  rect?: { x: number; y: number; w: number; h: number };
+}): Promise<{
+  page: number;
+  pageNumber: number;
+  pageSize: { w: number; h: number };
+  region?: { x: number; y: number; w: number; h: number };
+  itemCount: number;
+  totalItems: number;
+  truncated: boolean;
+  hint?: string | null;
+  fullText: string;
+  items: { text: string; x: number; y: number; w: number; h: number }[];
+}> {
+  return invoke("agent_open_page_text", opts);
+}
+
+export async function agentOpenSearchText(opts: {
+  renderKey: string;
+  query: string;
+  page?: number;
+  caseSensitive?: boolean;
+}): Promise<{
+  query: string;
+  hitCount: number;
+  hits: {
+    page: number;
+    pageNumber: number;
+    snippet: string;
+    bbox: { x: number; y: number; w: number; h: number };
+    rect: { x: number; y: number; w: number; h: number };
+  }[];
+}> {
+  return invoke("agent_open_search_text", opts);
+}
+
+export async function agentGetGuideInfo(): Promise<AgentGuideInfo> {
+  return invoke("agent_get_guide_info");
+}
+
+export async function agentInstallSkills(target?: string): Promise<{
+  installed: { target: string; path: string }[];
+  exePath: string;
+  mcpConfig: Record<string, unknown>;
+}> {
+  return invoke("agent_install_skills", { target });
+}
+
+export async function agentLlmTurn(request: {
+  config: AgentProviderConfig;
+  systemPrompt: string;
+  messages: AgentTurnMessage[];
+  tools: Record<string, unknown>[];
+}): Promise<AgentLlmResponse> {
+  return invoke("agent_llm_turn", { request });
+}
+
+export async function agentTestProvider(config: AgentProviderConfig): Promise<{
+  ok: boolean;
+  provider: string;
+  model: string;
+  reply: string;
+}> {
+  return invoke("agent_test_provider", { config });
+}
+
+export async function agentDetectClis(): Promise<DetectedCli[]> {
+  return invoke("agent_detect_clis");
+}
+
+export async function agentRunCli(req: {
+  runId: string;
+  cliKind: string;
+  binaryPath?: string;
+  model?: string;
+  extraArgs?: string;
+  prompt: string;
+  docName: string;
+  currentPage: number;
+  allowEdits: boolean;
+  author: string;
+  defaultLayer: string;
+  renderKey?: string;
+  docPath?: string;
+  payload: SavePayload;
+}): Promise<{
+  text: string;
+  stderr: string;
+  exitCode: number;
+  markups: Markup[];
+  layers: unknown;
+  markupsChanged: boolean;
+}> {
+  return invoke("agent_run_cli", { req });
+}
+
+export async function agentCancelCli(runId: string): Promise<boolean> {
+  return invoke("agent_cancel_cli", { runId });
+}
+
 // ---- Interactive 3D PDF Model Decoding (U3D / PRC) ----
 
 export interface ThreeDMesh {
@@ -1488,12 +1667,20 @@ export async function readAppFile(name: string): Promise<string | null> {
   return invoke("read_app_file", { name });
 }
 
-export async function writeAppFile(name: string, contents: string): Promise<void> {
+export async function writeAppFile(
+  name: string,
+  contents: string,
+  opts?: { private?: boolean },
+): Promise<void> {
   if (!isTauri) {
     localStorage.setItem(`foenix.file.${name}`, contents);
     return;
   }
-  return invoke("write_app_file", { name, contents });
+  return invoke("write_app_file", {
+    name,
+    contents,
+    ...(opts?.private !== undefined ? { private: opts.private } : {}),
+  });
 }
 
 // ---- OS clipboard ----

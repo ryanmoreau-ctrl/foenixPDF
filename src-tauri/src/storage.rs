@@ -379,27 +379,240 @@ pub fn get_cli_args(pending: State<crate::PendingFiles>) -> Vec<String> {
 }
 
 fn safe_app_path(app_dir: &Path, name: &str) -> Result<PathBuf, String> {
-    if name.contains("..") || name.starts_with('/') || name.starts_with('\\') {
+    use std::path::Component;
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.starts_with('\\')
+        || name.contains("..")
+        || name.as_bytes().get(1) == Some(&b':')
+    {
         return Err("invalid file name".into());
     }
-    Ok(app_dir.join(name))
+    let mut rel = PathBuf::new();
+    for comp in Path::new(name).components() {
+        match comp {
+            Component::Normal(seg) => rel.push(seg),
+            _ => return Err("invalid file name".into()),
+        }
+    }
+    if rel.as_os_str().is_empty() {
+        return Err("invalid file name".into());
+    }
+    Ok(app_dir.join(rel))
 }
 
-#[tauri::command]
-pub fn read_app_file(state: State<AppState>, name: String) -> Result<Option<String>, String> {
-    let path = safe_app_path(&state.app_dir, &name)?;
+fn is_private_app_file(name: &str) -> bool {
+    Path::new(name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("agent-config.json"))
+}
+
+#[cfg(unix)]
+static PRIVATE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn read_app_file_impl(app_dir: &Path, name: &str) -> Result<Option<String>, String> {
+    let path = safe_app_path(app_dir, name)?;
     match std::fs::read_to_string(&path) {
-        Ok(s) => Ok(Some(s)),
+        Ok(s) => {
+            // Tighten any pre-existing agent-config.json created before 0600 enforcement
+            // (never follow symlinks to chmod an external target).
+            #[cfg(unix)]
+            if is_private_app_file(name) {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                    if meta.file_type().is_file() && (meta.permissions().mode() & 0o077) != 0 {
+                        let _ = std::fs::set_permissions(
+                            &path,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
+                    }
+                }
+            }
+            Ok(Some(s))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
 }
 
-#[tauri::command]
-pub fn write_app_file(state: State<AppState>, name: String, contents: String) -> Result<(), String> {
-    let path = safe_app_path(&state.app_dir, &name)?;
+pub(crate) fn write_app_file_impl(
+    app_dir: &Path,
+    name: &str,
+    contents: &str,
+    private: bool,
+) -> Result<(), String> {
+    let path = safe_app_path(app_dir, name)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    let restrict = private || is_private_app_file(name);
+    if restrict {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            use std::sync::atomic::Ordering;
+            // Write atomically via a 0600 sibling temp file so secrets are never
+            // momentarily world-readable and existing looser files are replaced.
+            let parent = path.parent().unwrap_or(app_dir);
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("config");
+            let mut tmp_path = None;
+            let mut tmp_file = None;
+            let pid = std::process::id();
+            let now = now_ms();
+            let seq = PRIVATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            for attempt in 0u32..32 {
+                let candidate = parent.join(format!(".{file_name}.{pid}.{now}.{seq}.{attempt}.tmp"));
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&candidate)
+                {
+                    Ok(f) => {
+                        tmp_path = Some(candidate);
+                        tmp_file = Some(f);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            let (tmp_path, mut file) = match (tmp_path, tmp_file) {
+                (Some(p), Some(f)) => (p, f),
+                _ => return Err("failed to allocate private temp file".into()),
+            };
+            if let Err(e) = file
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .and_then(|()| file.write_all(contents.as_bytes()))
+                .and_then(|()| file.flush())
+            {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e.to_string());
+            }
+            drop(file);
+            if let Err(e) = std::fs::rename(&tmp_path, &path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e.to_string());
+            }
+            return Ok(());
+        }
+    }
     std::fs::write(&path, contents).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn read_app_file(state: State<AppState>, name: String) -> Result<Option<String>, String> {
+    read_app_file_impl(&state.app_dir, &name)
+}
+
+#[tauri::command]
+pub fn write_app_file(
+    state: State<AppState>,
+    name: String,
+    contents: String,
+    private: Option<bool>,
+) -> Result<(), String> {
+    write_app_file_impl(&state.app_dir, &name, &contents, private.unwrap_or(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_file_rejects_traversal_and_enforces_owner_only_permissions_for_agent_config() {
+        let dir = std::env::temp_dir().join(format!("fx_storage_test_{}_{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Path traversal, empty, absolute, and drive-prefixed paths rejected
+        assert!(write_app_file_impl(&dir, "../escape.json", "{}", false).is_err());
+        assert!(read_app_file_impl(&dir, "/etc/passwd").is_err());
+        assert!(write_app_file_impl(&dir, "", "{}", false).is_err());
+        assert!(write_app_file_impl(&dir, "C:\\evil.json", "{}", false).is_err());
+        assert!(write_app_file_impl(&dir, "./agent-config.json", "{}", false).is_err());
+
+        // Missing file returns Ok(None)
+        assert_eq!(read_app_file_impl(&dir, "agent-config.json").unwrap(), None);
+
+        // New agent-config.json automatically gets 0600 on Unix even when private=false
+        let secret = r#"{"apiKeys":{"openai":"sk-test-secret"}}"#;
+        write_app_file_impl(&dir, "agent-config.json", secret, false).unwrap();
+        assert_eq!(
+            read_app_file_impl(&dir, "agent-config.json").unwrap().as_deref(),
+            Some(secret)
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let cfg_path = dir.join("agent-config.json");
+            let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "agent-config.json must be 0600, got {:o}", mode);
+
+            // No stray temp files left behind
+            let entries: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(entries, vec!["agent-config.json"]);
+
+            // Migration: pre-existing 0644 agent-config.json tightened to 0600 on read
+            std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777, 0o644);
+            let loaded = read_app_file_impl(&dir, "agent-config.json").unwrap();
+            assert_eq!(loaded.as_deref(), Some(secret));
+            let migrated_mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(migrated_mode, 0o600, "existing config read must migrate perms to 0600");
+
+            // Migration: pre-existing 0644 agent-config.json replaced with 0600 on write
+            std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            write_app_file_impl(&dir, "agent-config.json", r#"{"mode":"cli"}"#, true).unwrap();
+            let rewritten_mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(rewritten_mode, 0o600, "rewrite must enforce 0600");
+
+            // Explicit private=true enforces 0600 for arbitrary app files
+            write_app_file_impl(&dir, "custom-secret.json", "{}", true).unwrap();
+            let custom_mode = std::fs::metadata(dir.join("custom-secret.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(custom_mode, 0o600);
+
+            // Concurrent private writes never collide or leave temp files behind
+            let handles: Vec<_> = (0..8)
+                .map(|t| {
+                    let d = dir.clone();
+                    std::thread::spawn(move || {
+                        for k in 0..8 {
+                            let body = format!(r#"{{"t":{t},"k":{k}}}"#);
+                            write_app_file_impl(&d, "agent-config.json", &body, true).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            let final_mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(final_mode, 0o600);
+            let final_raw = read_app_file_impl(&dir, "agent-config.json").unwrap().unwrap();
+            assert!(serde_json::from_str::<serde_json::Value>(&final_raw).is_ok());
+            let left: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(left.is_empty(), "concurrent writes left temp files: {left:?}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

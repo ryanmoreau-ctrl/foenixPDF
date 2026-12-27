@@ -2,7 +2,7 @@ import React, { useMemo } from "react";
 import type { Calibration, LineEnding, Markup, Point, Preferences } from "../types";
 import { fillAlpha, lineEndings } from "../types";
 import { centroid, markupBBox, pointsBBox, rotationCenter } from "../core/geometry";
-import { measurementLabel, segmentReadouts } from "../core/measure";
+import { measurementLabel, measurementLabelFontSize, measurementLabelHalo, segmentReadouts } from "../core/measure";
 import { computeLegendRows } from "../core/legend";
 import { hatchSegments, type Bounds } from "../core/hatch";
 import { snapshotPreview } from "../core/snapshotPreview";
@@ -207,7 +207,29 @@ function pathMidpoint(pts: Point[]): { p: Point; angle: number } {
  * A measurement label sitting centred on its own line and just clear of it,
  * rotated to follow the line and flipped so it never reads upside-down.
  */
-function OnLineLabel({ pts, text, color, fontSize, offset, halo = "#ffffff" }: { pts: Point[]; text: string; color: string; fontSize: number; offset: number; halo?: string }) {
+function OnLineLabel({
+  pts,
+  text,
+  color,
+  fontSize,
+  fontFamily,
+  bold,
+  italic,
+  offset,
+  halo = "#ffffff",
+  haloWidth = 3,
+}: {
+  pts: Point[];
+  text: string;
+  color: string;
+  fontSize: number;
+  fontFamily: string;
+  bold?: boolean;
+  italic?: boolean;
+  offset: number;
+  halo?: string;
+  haloWidth?: number;
+}) {
   const { p, angle } = pathMidpoint(pts);
   let deg = (angle * 180) / Math.PI;
   if (deg > 90 || deg < -90) deg += 180; // keep it right-way-up
@@ -222,10 +244,12 @@ function OnLineLabel({ pts, text, color, fontSize, offset, halo = "#ffffff" }: {
       transform={`rotate(${deg.toFixed(2)} ${ax} ${ay})`}
       textAnchor="middle"
       fontSize={fontSize}
-      fontFamily="Helvetica, sans-serif"
+      fontFamily={fontFamily}
+      fontWeight={bold ? "bold" : undefined}
+      fontStyle={italic ? "italic" : undefined}
       fill={color}
       stroke={halo}
-      strokeWidth={3}
+      strokeWidth={haloWidth}
       paintOrder="stroke"
       style={{ ...UNKERNED, userSelect: "none" }}
     >
@@ -551,7 +575,7 @@ export function CalloutLeader({
   if (leader.length === 0 || m.points.length < 2) return null;
   const rawLw = m.leaderWidth ?? m.lineWidth; // leader weight is its own
   if (!(rawLw > 0)) return null;
-  const lw = Math.max(0.25, rawLw);
+  const lw = Math.max(0.05, rawLw);
   const tip = leader[0];
   const knees = leader.slice(1);
   // meet the box on whichever side the tip is on
@@ -619,7 +643,7 @@ function markupBody(m: Markup, ctx: MarkupRenderCtx, dimmed?: boolean, hideText?
   // drawn at all (annotate.rs's `stroke_on` says the same for the file).
   const noLine = !(m.lineWidth > 0);
   const disableLw = !!ctx.prefs.disableLineWeights;
-  const sw = disableLw ? Math.max(0.25, 1 / (ctx.scale ?? 1)) : Math.max(0.25, m.lineWidth);
+  const sw = disableLw ? Math.max(0.05, 1 / (ctx.scale ?? 1)) : Math.max(0.05, m.lineWidth);
   // the highlighter's nib is butt-capped, so its dashes need no cap allowance
   const dash = dashArray(m.lineStyle, sw, m.type !== "highlighter");
   const fill = m.fillColor ? dcFill(m.fillColor) : "none";
@@ -635,51 +659,28 @@ function markupBody(m: Markup, ctx: MarkupRenderCtx, dimmed?: boolean, hideText?
   const bb = pointsBBox(m.points);
   const c = centroid(m.points);
   const label = ctx.showMeasurements ? measurementLabel(m, ctx.calibrations, ctx.prefs) : "";
-  const labelFs = Math.max(9, m.fontSize * 0.9);
+  const labelFs = measurementLabelFontSize(m);
+  const labelHaloW = measurementLabelHalo(labelFs);
+  const labelFont = cssFontFamily(m.fontFamily);
+  const labelWeight = m.bold ? "bold" : undefined;
+  const labelStyle = m.italic ? "italic" : undefined;
   const labelEl = label ? (
-    m.labelPos ? (
-      <g>
-        <line
-          x1={c.x}
-          y1={c.y}
-          x2={m.labelPos.x}
-          y2={m.labelPos.y}
-          stroke={stroke}
-          strokeWidth={Math.max(0.75, sw * 0.6)}
-          strokeDasharray="3 2"
-          strokeOpacity={opacity * 0.85}
-        />
-        <text
-          x={m.labelPos.x}
-          y={m.labelPos.y}
-          textAnchor="middle"
-          fontSize={labelFs}
-          fontFamily="Helvetica, sans-serif"
-          fill={stroke}
-          stroke={halo}
-          strokeWidth={3}
-          paintOrder="stroke"
-          style={{ ...UNKERNED, userSelect: "none" }}
-        >
-          {label}
-        </text>
-      </g>
-    ) : (
-      <text
-        x={c.x}
-        y={bb.minY - 4}
-        textAnchor="middle"
-        fontSize={labelFs}
-        fontFamily="Helvetica, sans-serif"
-        fill={stroke}
-        stroke={halo}
-        strokeWidth={3}
-        paintOrder="stroke"
-        style={{ ...UNKERNED, userSelect: "none" }}
-      >
-        {label}
-      </text>
-    )
+    <text
+      x={m.labelPos ? m.labelPos.x : c.x}
+      y={m.labelPos ? m.labelPos.y : bb.minY - 4}
+      textAnchor="middle"
+      fontSize={labelFs}
+      fontFamily={labelFont}
+      fontWeight={labelWeight}
+      fontStyle={labelStyle}
+      fill={stroke}
+      stroke={halo}
+      strokeWidth={labelHaloW}
+      paintOrder="stroke"
+      style={{ ...UNKERNED, userSelect: "none" }}
+    >
+      {label}
+    </text>
   ) : null;
 
   const segLabelsEl =
@@ -691,11 +692,13 @@ function markupBody(m: Markup, ctx: MarkupRenderCtx, dimmed?: boolean, hideText?
             x={seg.mid.x}
             y={seg.mid.y - 3}
             textAnchor="middle"
-            fontSize={Math.max(8, m.fontSize * 0.78)}
-            fontFamily="Helvetica, sans-serif"
+            fontSize={Math.max(3, labelFs * 0.82)}
+            fontFamily={labelFont}
+            fontWeight={labelWeight}
+            fontStyle={labelStyle}
             fill={stroke}
             stroke={halo}
-            strokeWidth={2.5}
+            strokeWidth={Math.min(2.5, labelHaloW)}
             paintOrder="stroke"
             style={{ ...UNKERNED, userSelect: "none" }}
           >
@@ -809,8 +812,12 @@ function markupBody(m: Markup, ctx: MarkupRenderCtx, dimmed?: boolean, hideText?
               text={label}
               color={stroke}
               fontSize={labelFs}
-              offset={Math.max(5, m.fontSize * 0.45 + sw)}
+              fontFamily={labelFont}
+              bold={m.bold}
+              italic={m.italic}
+              offset={Math.max(4, labelFs * 0.45 + sw)}
               halo={halo}
+              haloWidth={labelHaloW}
             />
           ) : (
             labelEl
@@ -869,7 +876,7 @@ function markupBody(m: Markup, ctx: MarkupRenderCtx, dimmed?: boolean, hideText?
               x2={extA[1].x}
               y2={extA[1].y}
               stroke={stroke}
-              strokeWidth={Math.max(0.5, sw * 0.7)}
+              strokeWidth={Math.max(0.1, sw * 0.7)}
               strokeOpacity={opacity * 0.85}
             />
           )}
@@ -880,7 +887,7 @@ function markupBody(m: Markup, ctx: MarkupRenderCtx, dimmed?: boolean, hideText?
               x2={extB[1].x}
               y2={extB[1].y}
               stroke={stroke}
-              strokeWidth={Math.max(0.5, sw * 0.7)}
+              strokeWidth={Math.max(0.1, sw * 0.7)}
               strokeOpacity={opacity * 0.85}
             />
           )}
@@ -892,7 +899,18 @@ function markupBody(m: Markup, ctx: MarkupRenderCtx, dimmed?: boolean, hideText?
             </>
           )}
           {label && !m.labelPos ? (
-            <OnLineLabel pts={[da, db]} text={label} color={stroke} fontSize={labelFs} offset={Math.max(5, m.fontSize * 0.45 + sw)} halo={halo} />
+            <OnLineLabel
+              pts={[da, db]}
+              text={label}
+              color={stroke}
+              fontSize={labelFs}
+              fontFamily={labelFont}
+              bold={m.bold}
+              italic={m.italic}
+              offset={Math.max(4, labelFs * 0.45 + sw)}
+              halo={halo}
+              haloWidth={labelHaloW}
+            />
           ) : (
             labelEl
           )}
@@ -950,7 +968,7 @@ function markupBody(m: Markup, ctx: MarkupRenderCtx, dimmed?: boolean, hideText?
                 points={`${anchor.x},${anchor.y} ${boxEdgeX + (boxEdgeX === cb.x ? -10 : 10)},${boxEdgeY} ${boxEdgeX},${boxEdgeY}`}
                 fill="none"
                 stroke={stroke}
-                strokeWidth={Math.max(0.25, m.leaderWidth ?? sw)}
+                strokeWidth={Math.max(0.05, m.leaderWidth ?? sw)}
                 strokeOpacity={opacity}
               />
               <Ending
@@ -1388,11 +1406,12 @@ function markupBody(m: Markup, ctx: MarkupRenderCtx, dimmed?: boolean, hideText?
               x={m.labelPos ? m.labelPos.x : bb.maxX + 6}
               y={m.labelPos ? m.labelPos.y : bb.minY + 4}
               fontSize={labelFs}
-              fontFamily="Helvetica, sans-serif"
-              fontWeight="bold"
+              fontFamily={labelFont}
+              fontWeight={labelWeight ?? "bold"}
+              fontStyle={labelStyle}
               fill={stroke}
               stroke={halo}
-              strokeWidth={3}
+              strokeWidth={labelHaloW}
               paintOrder="stroke"
               style={UNKERNED}
             >

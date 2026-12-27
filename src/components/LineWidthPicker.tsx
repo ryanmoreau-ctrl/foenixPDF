@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 /** 0 is "no line" — a fill or a hatch with no outline, a text box with no border. */
-export const LINE_WIDTHS = [0, 0.5, 1, 1.5, 2, 3, 4, 6, 8, 12];
+export const LINE_WIDTHS = [0, 0.2, 0.5, 1, 1.5, 2, 3, 4, 6, 8, 12];
 
 /** Accept bare numbers and (out of habit) a trailing "pt", without displaying a unit. */
 function parseWidth(s: string): number | null {
@@ -39,7 +39,7 @@ export function LineWidthPicker({
   onChange,
   min = 0,
   max = 96,
-  step = 0.25,
+  step = 0.1,
   className,
   title = "Line width — type any value (0 for no line) or pick a preset",
 }: {

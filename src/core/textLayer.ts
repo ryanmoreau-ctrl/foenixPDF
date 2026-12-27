@@ -25,7 +25,14 @@ export function mountNativeTextLayer(boxes: NativeTextBox[], container: HTMLElem
 
   for (const b of boxes) {
     if (!b.str) continue;
-    const h = Math.max(2, b.h);
+    const isVert = b.str.length >= 2 && b.h > b.w * 1.8;
+    const isDiag = !isVert && b.str.length >= 4 && b.h > b.w * 0.55;
+    const rawH = isVert
+      ? b.w
+      : isDiag
+        ? Math.min(b.h, Math.hypot(b.w, b.h) / Math.max(1, b.str.length * 0.55))
+        : b.h;
+    const h = Math.max(2, rawH);
     if (lastY !== null && Math.abs(b.y - lastY) > Math.max(h, lastH) * 0.55) {
       frag.appendChild(document.createElement("br"));
     }
@@ -35,7 +42,19 @@ export function mountNativeTextLayer(boxes: NativeTextBox[], container: HTMLElem
     span.style.top = `calc(${b.y}px * var(--scale-factor))`;
     span.style.fontSize = `calc(${h}px * var(--scale-factor))`;
     span.style.fontFamily = "sans-serif";
-    if (ctx && b.w > 0.25) {
+    if (isVert) {
+      span.style.writingMode = "vertical-rl";
+      if (ctx && b.h > 0.25) {
+        ctx.font = `${h}px sans-serif`;
+        const mw = ctx.measureText(b.str).width;
+        if (mw > 0.25) {
+          const sy = Math.max(0.2, Math.min(4.0, b.h / mw));
+          if (Math.abs(sy - 1) > 0.02) {
+            span.style.transform = `scaleY(${sy.toFixed(4)})`;
+          }
+        }
+      }
+    } else if (ctx && b.w > 0.25) {
       ctx.font = `${h}px sans-serif`;
       const mw = ctx.measureText(b.str).width;
       if (mw > 0.25) {

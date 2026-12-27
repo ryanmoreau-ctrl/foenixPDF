@@ -20,7 +20,8 @@ import { hatchSegments } from "./hatch";
 import { inkPath } from "./ink";
 import { dashArray } from "./lineStyles";
 import { BBoxGrid, bboxesOverlap, cachedDrawnBBox, cachedRenderBBox, type MarkupSpatialIndex } from "./markupIndex";
-import { measurementLabel, segmentReadouts } from "./measure";
+import { measurementLabel, measurementLabelFontSize, measurementLabelHalo, segmentReadouts } from "./measure";
+import { cssFontFamily } from "./textLayout";
 import { adaptColorForDarkWorkspace, normalizeDarkBg } from "./workspaceDark";
 import { cloudPath, curvedPathD, squigglyPath, type MarkupRenderCtx } from "../components/MarkupSvg";
 
@@ -461,9 +462,14 @@ function drawHaloText(
   color: string,
   halo: string,
   haloWidth = 3,
+  fontFamily = "Helvetica, sans-serif",
+  bold = false,
+  italic = false,
 ): void {
   ctx.save();
-  ctx.font = `${fontSize}px Helvetica, sans-serif`;
+  const style = italic ? "italic " : "";
+  const weight = bold ? "bold " : "";
+  ctx.font = `${style}${weight}${fontSize}px ${fontFamily}`;
   ctx.textAlign = "center";
   ctx.textBaseline = "alphabetic";
   ctx.lineJoin = "round";
@@ -505,6 +511,10 @@ function drawOnLineLabel(
   fontSize: number,
   offset: number,
   halo: string,
+  haloWidth: number,
+  fontFamily: string,
+  bold: boolean,
+  italic: boolean,
 ): void {
   const { p, angle } = pathMidpoint(pts);
   let deg = (angle * 180) / Math.PI;
@@ -515,7 +525,7 @@ function drawOnLineLabel(
   ctx.save();
   ctx.translate(ax, ay);
   ctx.rotate(rad);
-  drawHaloText(ctx, text, 0, 0, fontSize, color, halo, 3);
+  drawHaloText(ctx, text, 0, 0, fontSize, color, halo, haloWidth, fontFamily, bold, italic);
   ctx.restore();
 }
 
@@ -640,7 +650,7 @@ export function drawMarkupsCanvas(
     const lockMul = m.locked ? 0.75 : 1;
     const stroke = dcStroke(m.color);
     const noLine = !(m.lineWidth > 0);
-    const sw = disableLw ? Math.max(0.25, 1 / scale) : Math.max(0.25, m.lineWidth);
+    const sw = disableLw ? Math.max(0.05, 1 / scale) : Math.max(0.05, m.lineWidth);
     const dash = parseDash(dashArray(m.lineStyle, sw, m.type !== "highlighter"));
     const fill = m.fillColor ? dcFill(m.fillColor) : null;
     const endingFill = m.endingFill ? dcFill(m.endingFill) : undefined;
@@ -650,27 +660,19 @@ export function drawMarkupsCanvas(
     const bb = pointsBBox(m.points);
     const c = centroid(m.points);
     const label = renderCtx.showMeasurements ? measurementLabel(m, renderCtx.calibrations, renderCtx.prefs) : "";
-    const labelFs = Math.max(9, m.fontSize * 0.9);
+    const labelFs = measurementLabelFontSize(m);
+    const labelHaloW = measurementLabelHalo(labelFs);
+    const labelFont = cssFontFamily(m.fontFamily);
+    const labelBold = !!m.bold;
+    const labelItalic = !!m.italic;
 
     const drawLabel = () => {
       if (!label) return;
       ctx.save();
       ctx.globalAlpha = lockMul;
-      if (m.labelPos) {
-        ctx.save();
-        ctx.strokeStyle = stroke;
-        ctx.lineWidth = Math.max(0.75, sw * 0.6);
-        ctx.globalAlpha = opacity * 0.85;
-        ctx.setLineDash([3, 2]);
-        ctx.beginPath();
-        ctx.moveTo(c.x, c.y);
-        ctx.lineTo(m.labelPos.x, m.labelPos.y);
-        ctx.stroke();
-        ctx.restore();
-        drawHaloText(ctx, label, m.labelPos.x, m.labelPos.y, labelFs, stroke, halo, 3);
-      } else {
-        drawHaloText(ctx, label, c.x, bb.minY - 4, labelFs, stroke, halo, 3);
-      }
+      const lx = m.labelPos ? m.labelPos.x : c.x;
+      const ly = m.labelPos ? m.labelPos.y : bb.minY - 4;
+      drawHaloText(ctx, label, lx, ly, labelFs, stroke, halo, labelHaloW, labelFont, labelBold, labelItalic);
       ctx.restore();
     };
 
@@ -678,9 +680,9 @@ export function drawMarkupsCanvas(
       if (!m.showSegments || !renderCtx.showMeasurements) return;
       ctx.save();
       ctx.globalAlpha = lockMul;
-      const fs = Math.max(8, m.fontSize * 0.78);
+      const fs = Math.max(3, labelFs * 0.82);
       for (const seg of segmentReadouts(m, renderCtx.calibrations, renderCtx.prefs)) {
-        drawHaloText(ctx, seg.text, seg.mid.x, seg.mid.y - 3, fs, stroke, halo, 2.5);
+        drawHaloText(ctx, seg.text, seg.mid.x, seg.mid.y - 3, fs, stroke, halo, Math.min(2.5, labelHaloW), labelFont, labelBold, labelItalic);
       }
       ctx.restore();
     };
@@ -762,7 +764,7 @@ export function drawMarkupsCanvas(
         }
         if ((m.type === "measure-length" || m.type === "measure-polylength") && label && !m.labelPos) {
           ctx.globalAlpha = lockMul;
-          drawOnLineLabel(ctx, m.points, label, stroke, labelFs, Math.max(5, m.fontSize * 0.45 + sw), halo);
+          drawOnLineLabel(ctx, m.points, label, stroke, labelFs, Math.max(4, labelFs * 0.45 + sw), halo, labelHaloW, labelFont, labelBold, labelItalic);
         } else {
           drawLabel();
         }
@@ -812,7 +814,7 @@ export function drawMarkupsCanvas(
             ctx.save();
             ctx.globalAlpha = opacity * 0.85;
             ctx.strokeStyle = stroke;
-            ctx.lineWidth = Math.max(0.5, sw * 0.7);
+            ctx.lineWidth = Math.max(0.1, sw * 0.7);
             ctx.beginPath();
             ctx.moveTo(extA[0].x, extA[0].y);
             ctx.lineTo(extA[1].x, extA[1].y);
@@ -823,7 +825,7 @@ export function drawMarkupsCanvas(
             ctx.save();
             ctx.globalAlpha = opacity * 0.85;
             ctx.strokeStyle = stroke;
-            ctx.lineWidth = Math.max(0.5, sw * 0.7);
+            ctx.lineWidth = Math.max(0.1, sw * 0.7);
             ctx.beginPath();
             ctx.moveTo(extB[0].x, extB[0].y);
             ctx.lineTo(extB[1].x, extB[1].y);
@@ -844,7 +846,7 @@ export function drawMarkupsCanvas(
         }
         if (label && !m.labelPos) {
           ctx.globalAlpha = lockMul;
-          drawOnLineLabel(ctx, [da, db], label, stroke, labelFs, Math.max(5, m.fontSize * 0.45 + sw), halo);
+          drawOnLineLabel(ctx, [da, db], label, stroke, labelFs, Math.max(4, labelFs * 0.45 + sw), halo, labelHaloW, labelFont, labelBold, labelItalic);
         } else {
           drawLabel();
         }

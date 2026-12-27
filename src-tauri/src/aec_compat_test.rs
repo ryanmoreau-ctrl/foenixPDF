@@ -1026,7 +1026,10 @@ fn studio_lww_merge_and_mcp_jsonrpc_and_3d_annot_inspection() {
     // 2. MCP JSON-RPC dispatcher (tools/list + pdf_info + reduce_file_size + error path)
     let list = dispatch_mcp_jsonrpc(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 3);
+    assert!(tools.len() >= 13);
+    assert!(tools.iter().any(|t| t["name"] == "pdf_info"));
+    assert!(tools.iter().any(|t| t["name"] == "add_markups"));
+    assert!(tools.iter().any(|t| t["name"] == "list_markups"));
 
     let tmp_pdf = std::env::temp_dir().join("fx_mcp_test.pdf");
     let tmp_opt = std::env::temp_dir().join("fx_mcp_opt.pdf");

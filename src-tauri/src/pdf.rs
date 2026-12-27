@@ -2050,6 +2050,11 @@ pub(crate) fn compute_label_for(m: &crate::model::Markup, calibrations: &serde_j
     if let Some(label) = &m.layout_label {
         return label.clone();
     }
+    if m.kind == "dimension" {
+        if let Some(txt) = m.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return txt.to_string();
+        }
+    }
     let (sx, sy) = find_calibration(calibrations, m.page, m.scale_id.as_deref(), m.points.first().map(|p| (p.x, p.y)))
         .unwrap_or((1.0, 1.0));
     let fmt_len = |inches: f64| -> String { format!("{:.2}'", inches / 12.0) };
@@ -2362,11 +2367,8 @@ fn paint_for_flatten(
 /// painted, because an embedded face is a subset of the glyphs it was told about.
 fn prepared_fonts(doc: &mut Document, markups: &[crate::model::Markup]) -> FontSet {
     let mut fonts = FontSet::add(doc, "Helvetica");
-    // Only text boxes and callouts are lettered in the markup's own family;
-    // labels, stamps and counts are Helvetica whatever it says. A line set in
-    // an installed family used to embed a subset of it that nothing drew with.
-    // A box with styled stretches draws in every weight and slant it uses, and
-    // each is its own face: one stand-in markup per style, with its text.
+    // Text boxes, callouts, and measurement labels are lettered in the markup's
+    // own family/weight/slant; stamps and counts stay Helvetica.
     let variants: Vec<crate::model::Markup> = markups
         .iter()
         .filter(|m| crate::annotate::is_text_box(m))
@@ -2376,6 +2378,12 @@ fn prepared_fonts(doc: &mut Document, markups: &[crate::model::Markup]) -> FontS
         .iter()
         .filter(|m| crate::annotate::is_text_box(m))
         .map(|m| (m, crate::annotate::drawn_text(m)))
+        .chain(
+            markups
+                .iter()
+                .filter(|m| crate::annotate::uses_label_font(m))
+                .map(|m| (m, crate::annotate::label_font_text(m))),
+        )
         .chain(variants.iter().map(|v| (v, v.text.clone().unwrap_or_default())))
         .collect();
     fonts.prepare(doc, &texts);

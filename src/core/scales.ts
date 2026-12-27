@@ -12,7 +12,7 @@ import { formatFtIn, SCALE_PRESETS, toInches } from "./measure";
 import { parsePageRange } from "./pageRange";
 import { uid } from "./id";
 
-/** Measurement tools that rely on a linear page scale (Count and Angle do not). */
+/** Measurement tools that rely on a linear page scale (Count, Angle, and Dimension do not force Set Scale). */
 export const SCALE_DEPENDENT_TOOLS = new Set<ToolId>([
   "measure-length",
   "measure-polylength",
@@ -21,7 +21,6 @@ export const SCALE_DEPENDENT_TOOLS = new Set<ToolId>([
   "measure-volume",
   "measure-radius",
   "dynamic-fill",
-  "dimension",
 ]);
 
 export const PAPER_UNITS: { id: PaperUnit; label: string; short: string; ptPerUnit: number }[] = [

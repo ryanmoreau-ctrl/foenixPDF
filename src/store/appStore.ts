@@ -168,7 +168,8 @@ export type SidebarPanel =
   | "spaces"
   | "sets"
   | "forms"
-  | "studio";
+  | "studio"
+  | "agent";
 
 const SIDEBAR_PANELS: SidebarPanel[] = [
   "thumbnails",
@@ -185,6 +186,7 @@ const SIDEBAR_PANELS: SidebarPanel[] = [
   "sets",
   "forms",
   "studio",
+  "agent",
 ];
 
 /**
@@ -673,7 +675,7 @@ export const DEFAULT_TOOL_PROPS: ToolDefaults = {
   // A fill is solid until it is asked not to be — its alpha is its own control,
   // not a share of the outline's.
   fillOpacity: 1,
-  lineWidth: 2,
+  lineWidth: 0.2,
   lineStyle: "solid",
   fontSize: 12,
   fontFamily: "Helvetica",
@@ -706,13 +708,13 @@ export const TOOL_SEED_PROPS: Record<string, Partial<ToolDefaults>> = {
   // a callout points at something, so its leader tip defaults to an arrow
   callout: { lineStart: "arrow", arrowStart: true },
   cloudplus: { lineStart: "arrow", arrowStart: true },
-  dimension: { lineStart: "arrow", lineEnd: "arrow", arrowStart: true, arrowEnd: true, lineWidth: 1.5 },
-  hyperlink: { color: "#2563eb", fillColor: "#2563eb", fillOpacity: 0.1, lineWidth: 1.25, lineStyle: "dashed" },
-  "file-attachment": { color: "#0f766e", fillColor: "#ccfbf1", fillOpacity: 0.9, lineWidth: 1.5 },
-  legend: { color: "#334155", fillColor: "#ffffff", fillOpacity: 0.96, lineWidth: 1, fontSize: 10 },
-  redact: { color: "#dc2626", fillColor: "#111827", fillOpacity: 0.35, lineWidth: 1.5 },
-  space: { color: "#0284c7", fillColor: "#38bdf8", fillOpacity: 0.16, lineWidth: 1.5, lineStyle: "dashed" },
-  flag: { color: "#eab308", fillColor: "#eab308", fillOpacity: 1, lineWidth: 1.5, fontSize: 10, bold: false, italic: false },
+  dimension: { lineStart: "arrow", lineEnd: "arrow", arrowStart: true, arrowEnd: true },
+  hyperlink: { color: "#2563eb", fillColor: "#2563eb", fillOpacity: 0.1, lineStyle: "dashed" },
+  "file-attachment": { color: "#0f766e", fillColor: "#ccfbf1", fillOpacity: 0.9 },
+  legend: { color: "#334155", fillColor: "#ffffff", fillOpacity: 0.96, fontSize: 10 },
+  redact: { color: "#dc2626", fillColor: "#111827", fillOpacity: 0.35 },
+  space: { color: "#0284c7", fillColor: "#38bdf8", fillOpacity: 0.16, lineStyle: "dashed" },
+  flag: { color: "#eab308", fillColor: "#eab308", fillOpacity: 1, fontSize: 10, bold: false, italic: false },
 };
 
 /** The effective defaults for a tool: generic ← per-tool seed ← saved/pinned. */

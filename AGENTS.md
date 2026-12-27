@@ -52,6 +52,13 @@ cargo run --manifest-path src-tauri/Cargo.toml --example convertdump -- in.docx 
 target/debug/foenixpdf --convert-to-pdf notes.md
                             # what the right-click entry runs: writes notes.pdf
                             # beside it (Markdown typeset clean-typeset) and exits
+target/debug/foenixpdf --mcp
+                            # standard MCP JSON-RPC 2.0 stdio server for external LLM agents
+target/debug/foenixpdf --agent-guide
+                            # print the canonical LLM Agent Guide (coordinates, schemas, workflow)
+target/debug/foenixpdf agent <info|text|search|render|markups|add|update|delete|reply|install-skill>
+                            # headless CLI for terminal agents to inspect PDFs, read existing
+                            # markups, render coordinate-grid crops, and author native markups
 ```
 
 Linux build deps: `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev`.

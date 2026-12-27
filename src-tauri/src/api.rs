@@ -29,16 +29,49 @@ pub(crate) fn dispatch_mcp_jsonrpc(rpc: &Value) -> Value {
     let result = match rpc_method {
         "initialize" => json!({
             "protocolVersion": "2024-11-05",
-            "capabilities": { "tools": {} },
-            "serverInfo": { "name": "foenixPDF", "version": env!("CARGO_PKG_VERSION") }
+            "capabilities": { "tools": {}, "resources": {}, "prompts": {} },
+            "serverInfo": { "name": "foenixPDF", "version": env!("CARGO_PKG_VERSION") },
+            "instructions": crate::agent_tools::AGENT_GUIDE_MD
         }),
-        "tools/list" => json!({
-            "tools": [
-                { "name": "pdf_info", "description": "Get page count, metadata, and security info for a PDF path" },
-                { "name": "extract_markups", "description": "Extract foenixPDF + external ISO 32000 markups from a PDF path" },
-                { "name": "reduce_file_size", "description": "Optimize and reduce file size of a PDF" }
-            ]
-        }),
+        "ping" => json!({}),
+        "tools/list" => {
+            let mut tools = crate::agent_tools::tool_definitions();
+            tools.push(json!({
+                "name": "pdf_info",
+                "description": "Get page count, metadata, and security info for a PDF path",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }
+            }));
+            tools.push(json!({
+                "name": "extract_markups",
+                "description": "Extract foenixPDF + external ISO 32000 markups from a PDF path",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }
+            }));
+            tools.push(json!({
+                "name": "reduce_file_size",
+                "description": "Optimize and reduce file size of a PDF",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "outputPath": { "type": "string" }
+                    },
+                    "required": ["path"]
+                }
+            }));
+            json!({ "tools": tools })
+        }
+        "resources/list" | "resources/read" | "prompts/list" | "prompts/get" => {
+            return crate::agent_cli::handle_mcp_request(rpc)
+                .unwrap_or_else(|| json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+        }
         "tools/call" => {
             let params = rpc.get("params").unwrap_or(&Value::Null);
             let tool = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -82,9 +115,13 @@ pub(crate) fn dispatch_mcp_jsonrpc(rpc: &Value) -> Value {
                         Err(e) => json!({ "error": e }),
                     }
                 }
-                _ => json!({ "error": format!("unknown tool: {tool}") }),
+                _ => match crate::agent_tools::dispatch_tool(tool, args) {
+                    Ok(v) => v,
+                    Err(e) => json!({ "error": e }),
+                },
             }
         }
+        m if m.starts_with("notifications/") => json!({}),
         _ => json!({ "error": format!("unknown method: {rpc_method}") }),
     };
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
@@ -164,6 +201,16 @@ fn handle_api_request(mut stream: TcpStream, token: &str) {
             send(&mut stream, "400 Bad Request", json!({ "error": "invalid JSON-RPC" }));
             return;
         };
+        let is_notification = rpc.get("id").is_none()
+            && rpc
+                .get("method")
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m.starts_with("notifications/"));
+        if is_notification {
+            let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        }
         send(&mut stream, "200 OK", dispatch_mcp_jsonrpc(&rpc));
         return;
     }

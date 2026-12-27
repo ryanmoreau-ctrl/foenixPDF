@@ -97,6 +97,7 @@ export type CommandId =
   | "panel-sets"
   | "panel-forms"
   | "panel-studio"
+  | "panel-agent"
   | "markups-list"
   // Sketch to Scale
   | "sketch-line"
@@ -245,6 +246,7 @@ export const COMMANDS: CommandDef[] = [
   { id: "panel-sets", label: "Sets panel", icon: "sets", toggle: true },
   { id: "panel-forms", label: "Forms & Signatures panel", icon: "forms", toggle: true },
   { id: "panel-studio", label: "Studio Collaboration panel", icon: "studio", toggle: true },
+  { id: "panel-agent", label: "AI Agent panel", icon: "agent", toggle: true },
   { id: "markups-list", label: "Markups List", icon: "table", shortcut: "Ctrl+M", toggle: true },
 
   { id: "sketch-line", label: "Sketch Line to Scale", icon: "sketch-line", toggle: true },
@@ -316,7 +318,7 @@ export const COMMAND_GROUPS: { group: string; ids: CommandId[] }[] = [
   { group: "Edit", ids: ["undo", "redo", "cut", "copy", "paste", "paste-in-place", "paste-to-pages", "duplicate", "delete", "select-all", "preferences", "profiles"] },
   { group: "Zoom & Pages", ids: ["zoom-in", "zoom-out", "fit-page", "fit-width", "zoom-100", "first-page", "prev-page", "next-page", "last-page"] },
   { group: "Layout & Splits", ids: ["view-single", "view-continuous", "view-facing", "split-vertical", "split-horizontal", "split-swap", "split-equal", "split-none", "sync-document", "sync-page"] },
-  { group: "Panels", ids: ["panel-thumbnails", "panel-bookmarks", "panel-flags", "panel-toolchest", "panel-layers", "panel-properties", "panel-scale", "panel-search", "panel-files", "panel-content", "panel-spaces", "panel-sets", "panel-forms", "panel-studio", "markups-list"] },
+  { group: "Panels", ids: ["panel-thumbnails", "panel-bookmarks", "panel-flags", "panel-toolchest", "panel-layers", "panel-properties", "panel-scale", "panel-search", "panel-files", "panel-content", "panel-spaces", "panel-sets", "panel-forms", "panel-studio", "panel-agent", "markups-list"] },
   { group: "Flags", ids: ["flag-add", "flag-action", "flag-properties", "flag-delete"] },
   {
     group: "Alignment",

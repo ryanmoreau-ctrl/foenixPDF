@@ -1,6 +1,6 @@
 import { AREA_UNITS, VOLUME_UNITS, type AreaUnit, type Calibration, type LengthUnit, type Markup, type Point, type Preferences, type ScalePreset, type VolumeUnit } from "../types";
 import type { SketchScale, SketchUnit } from "../store/appStore";
-import { angleAt, polygonArea } from "./geometry";
+import { angleAt, centroid, pointsBBox, polygonArea, rotationCenter, toLocalPoint } from "./geometry";
 
 /** Unit → inches conversion factor. */
 const TO_INCHES: Record<string, number> = {
@@ -479,6 +479,9 @@ export function formatAngle(degrees: number, prefs: Preferences): string {
 
 /** Human-readable label for a measurement markup. */
 export function measurementLabel(m: Markup, cals: Calibration[], prefs: Preferences): string {
+  // Dimension tool supports manual text overrides (e.g. for schematic / non-scale
+  // drawings) without altering the drawn geometry. Empty text falls back to measured.
+  if (m.type === "dimension" && m.text?.trim()) return m.text.trim();
   const r = computeMeasurement(m, cals, prefs);
   if (!r) return "";
   const cal = calibrationForMarkup(cals, m);
@@ -631,3 +634,319 @@ export const GROUPED_SCALE_PRESETS: { group: ScalePresetGroup; items: { index: n
       return a.preset.realDistance - b.preset.realDistance;
     }),
 }));
+
+// ---------------- Measurement label layout, hit-testing & length resizing ----------------
+
+/** Font size (in PDF points) used to draw a measurement markup's readout label. */
+export function measurementLabelFontSize(m: Pick<Markup, "fontSize">): number {
+  const raw = Number.isFinite(m.fontSize) && m.fontSize > 0 ? m.fontSize : 12;
+  return Math.max(3, raw);
+}
+
+/** Halo stroke width (in PDF points) proportional to the measurement label font size. */
+export function measurementLabelHalo(fontSize: number): number {
+  return Math.min(3, Math.max(1.2, fontSize * 0.25));
+}
+
+/** Whether a markup renders a measurement readout label (counts render inside their symbol). */
+export function hasMeasurementLabel(m: Pick<Markup, "type">): boolean {
+  return (
+    m.type !== "measure-count" &&
+    (m.type.startsWith("measure-") || m.type === "dimension" || m.type === "dynamic-fill")
+  );
+}
+
+/** Midpoint and tangent angle (radians) halfway along a polyline path. */
+export function measurementPathMidpoint(pts: Point[]): { p: Point; angle: number } {
+  if (pts.length < 2) return { p: pts[0] ?? { x: 0, y: 0 }, angle: 0 };
+  const segs: number[] = [];
+  let total = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const d = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+    segs.push(d);
+    total += d;
+  }
+  let half = total / 2;
+  for (let i = 0; i < segs.length; i++) {
+    if (half <= segs[i] || i === segs.length - 1) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      const t = segs[i] > 0.001 ? half / segs[i] : 0;
+      return {
+        p: { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t },
+        angle: Math.atan2(b.y - a.y, b.x - a.x),
+      };
+    }
+    half -= segs[i];
+  }
+  return { p: pts[0], angle: 0 };
+}
+
+/** Compute the drawn dimension-bar endpoints `[da, db]` for a 2- or 3-point `dimension` markup. */
+export function dimensionLineEndpoints(pts: Point[]): [Point, Point] | null {
+  if (pts.length < 2) return null;
+  const [a, b] = pts;
+  let da = a;
+  let db = b;
+  if (pts.length >= 3) {
+    const offPt = pts[2];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy);
+    if (len > 0.5) {
+      const nx = -dy / len;
+      const ny = dx / len;
+      const dist = (offPt.x - a.x) * nx + (offPt.y - a.y) * ny;
+      if (Math.abs(dist) > 2) {
+        da = { x: a.x + nx * dist, y: a.y + ny * dist };
+        db = { x: b.x + nx * dist, y: b.y + ny * dist };
+      }
+    }
+  }
+  return [da, db];
+}
+
+export interface MeasurementLabelPlace {
+  text: string;
+  /** Baseline anchor in the markup's local (unrotated) coordinate space. */
+  at: Point;
+  /** Text rotation in degrees (matches SVG `rotate(deg at.x at.y)`). */
+  deg: number;
+  fontSize: number;
+  /** Text anchor mode (`"middle"` for most labels; `"start"` for default radius label). */
+  anchor: "middle" | "start";
+  /** Approximate text width in PDF points. */
+  width: number;
+  ascent: number;
+  descent: number;
+}
+
+/**
+ * Compute where a measurement markup's readout label is drawn (in the markup's local
+ * coordinate space), matching `MarkupSvg`, `markupCanvas`, and Rust `annotate.rs`.
+ */
+export function measurementLabelPlacement(
+  m: Markup,
+  cals: Calibration[],
+  prefs: Preferences,
+): MeasurementLabelPlace | null {
+  if (!hasMeasurementLabel(m) || m.points.length === 0) return null;
+  const text = measurementLabel(m, cals, prefs);
+  if (!text) return null;
+  const fontSize = measurementLabelFontSize(m);
+  const sw = Math.max(0.05, m.lineWidth || 0.2);
+  const width = Math.max(fontSize * 1.4, text.length * fontSize * (m.bold ? 0.62 : 0.57));
+  const ascent = fontSize * 0.92;
+  const descent = fontSize * 0.28;
+
+  if (m.labelPos) {
+    return { text, at: { x: m.labelPos.x, y: m.labelPos.y }, deg: 0, fontSize, anchor: "middle", width, ascent, descent };
+  }
+  if (m.type === "measure-length" || m.type === "measure-polylength") {
+    const { p, angle } = measurementPathMidpoint(m.points);
+    let deg = (angle * 180) / Math.PI;
+    if (deg > 90 || deg < -90) deg += 180;
+    const rad = (deg * Math.PI) / 180;
+    const off = Math.max(4, fontSize * 0.45 + sw);
+    const at = { x: p.x + Math.sin(rad) * off, y: p.y - Math.cos(rad) * off };
+    return { text, at, deg, fontSize, anchor: "middle", width, ascent, descent };
+  }
+  if (m.type === "dimension") {
+    const ends = dimensionLineEndpoints(m.points);
+    if (!ends) return null;
+    const { p, angle } = measurementPathMidpoint(ends);
+    let deg = (angle * 180) / Math.PI;
+    if (deg > 90 || deg < -90) deg += 180;
+    const rad = (deg * Math.PI) / 180;
+    const off = Math.max(4, fontSize * 0.45 + sw);
+    const at = { x: p.x + Math.sin(rad) * off, y: p.y - Math.cos(rad) * off };
+    return { text, at, deg, fontSize, anchor: "middle", width, ascent, descent };
+  }
+  const bb = pointsBBox(m.points);
+  const c = centroid(m.points);
+  return { text, at: { x: c.x, y: bb.minY - 4 }, deg: 0, fontSize, anchor: "middle", width, ascent, descent };
+}
+
+/** True when page-space point `worldPt` lands inside a measurement markup's rendered label. */
+export function hitTestMeasurementLabel(
+  m: Markup,
+  worldPt: Point,
+  cals: Calibration[],
+  prefs: Preferences,
+  pad = 4,
+): boolean {
+  const pl = measurementLabelPlacement(m, cals, prefs);
+  if (!pl) return false;
+  const lp = toLocalPoint(m, worldPt);
+  const dx = lp.x - pl.at.x;
+  const dy = lp.y - pl.at.y;
+  const rad = (-pl.deg * Math.PI) / 180;
+  const rx = dx * Math.cos(rad) - dy * Math.sin(rad);
+  const ry = dx * Math.sin(rad) + dy * Math.cos(rad);
+  const minX = (pl.anchor === "middle" ? -pl.width / 2 : 0) - pad;
+  const maxX = (pl.anchor === "middle" ? pl.width / 2 : pl.width) + pad;
+  const minY = -pl.ascent - pad;
+  const maxY = pl.descent + pad;
+  return rx >= minX && rx <= maxX && ry >= minY && ry <= maxY;
+}
+
+/** Parse a number that may include a fraction like `6 1/2` or `3/8`. */
+function parseNumOrFraction(s: string): number {
+  const t = s.trim();
+  if (!t) return NaN;
+  const mixed = t.match(/^(\d+(?:\.\d+)?)\s+(\d+)\s*\/\s*(\d+)$/);
+  if (mixed) {
+    const den = parseFloat(mixed[3]);
+    return den > 0 ? parseFloat(mixed[1]) + parseFloat(mixed[2]) / den : NaN;
+  }
+  const frac = t.match(/^(\d+)\s*\/\s*(\d+)$/);
+  if (frac) {
+    const den = parseFloat(frac[2]);
+    return den > 0 ? parseFloat(frac[1]) / den : NaN;
+  }
+  return Number(t);
+}
+
+/**
+ * Parse a user-typed length (e.g. `500`, `500 mm`, `0.5 m`, `50 cm`, `2'-6"`, `18"`,
+ * `3.5 ft`, `2 yd`) into real-world inches (or raw PDF points when `calibrated` is false).
+ * A bare number without a unit suffix uses `fallbackUnit`.
+ */
+export function parseTypedLength(raw: string, fallbackUnit: LengthUnit, calibrated: boolean): number | null {
+  const s = raw.trim().replace(/[′’]/g, "'").replace(/[″“”]/g, '"').replace(/,/g, "");
+  if (!s) return null;
+
+  // Feet-and-inches shorthand: `12'-6"`, `12' 6 1/2"`, `12'6"`, `5'`
+  const ftIn = s.match(/^(\d+(?:\.\d+)?)\s*'\s*(?:[-\s]\s*([\d.\s/]+?)\s*"?)?$/);
+  if (ftIn) {
+    const ft = parseFloat(ftIn[1]);
+    const inc = ftIn[2] ? parseNumOrFraction(ftIn[2]) : 0;
+    if (!Number.isFinite(ft) || !Number.isFinite(inc) || ft < 0 || inc < 0) return null;
+    const total = ft * 12 + inc;
+    return total > 0 ? total : null;
+  }
+
+  // Inches shorthand: `18"`, `6 1/2"`
+  const inOnly = s.match(/^([\d.\s/]+?)\s*"$/);
+  if (inOnly) {
+    const inc = parseNumOrFraction(inOnly[1]);
+    return Number.isFinite(inc) && inc > 0 ? inc : null;
+  }
+
+  // Value with optional unit suffix (`mm`, `cm`, `m`, `in`, `ft`, `yd`, `pt`)
+  const m = s.match(/^([\d.\s/]+?)\s*(mm|cm|m|in|inch|inches|ft|foot|feet|yd|yard|yards|pt|pts)?$/i);
+  if (!m) return null;
+  const val = parseNumOrFraction(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return null;
+  const unitTok = m[2]?.toLowerCase();
+  if (!unitTok) {
+    if (!calibrated) return val; // uncalibrated page: raw PDF points
+    return toInches(val, fallbackUnit === "ft-in" ? "ft" : fallbackUnit);
+  }
+  switch (unitTok) {
+    case "mm": return toInches(val, "mm");
+    case "cm": return toInches(val, "cm");
+    case "m": return toInches(val, "m");
+    case "in": case "inch": case "inches": return val;
+    case "ft": case "foot": case "feet": return val * 12;
+    case "yd": case "yard": case "yards": return val * 36;
+    case "pt": case "pts": return calibrated ? val / 72 : val;
+    default: return null;
+  }
+}
+
+/**
+ * Resize a `measure-length`, `dimension`, or `measure-radius` markup so its measured
+ * value equals `targetValue` (real inches when calibrated, PDF points when uncalibrated).
+ * Anchors `points[0]` (or ellipse center for radius) and adjusts the far end cleanly along
+ * the existing angle (respecting Separate Y Scale and slope factor).
+ */
+export function resizeLengthMarkup(m: Markup, targetValue: number, cals: Calibration[]): Markup | null {
+  if (!(targetValue > 0 && Number.isFinite(targetValue)) || m.points.length < 2) return null;
+  const cal = calibrationForMarkup(cals, m);
+  const sf = slopeFactor(m.slope, m.slopeMode);
+
+  const compensateRotation = (nextPoints: Point[]): Point[] => {
+    if (!m.rotation) return nextPoints;
+    // Keep points[0] pinned at the exact same world-space position even if rotated.
+    const rad = (m.rotation * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const cOld = rotationCenter(m);
+    const cNew = rotationCenter({ ...m, points: nextPoints });
+    const p0Old = m.points[0];
+    const p0New = nextPoints[0];
+    const worldOld = {
+      x: cOld.x + (p0Old.x - cOld.x) * cos - (p0Old.y - cOld.y) * sin,
+      y: cOld.y + (p0Old.x - cOld.x) * sin + (p0Old.y - cOld.y) * cos,
+    };
+    const worldNew = {
+      x: cNew.x + (p0New.x - cNew.x) * cos - (p0New.y - cNew.y) * sin,
+      y: cNew.y + (p0New.x - cNew.x) * sin + (p0New.y - cNew.y) * cos,
+    };
+    const dx = worldOld.x - worldNew.x;
+    const dy = worldOld.y - worldNew.y;
+    return nextPoints.map((pt) => ({ x: pt.x + dx, y: pt.y + dy }));
+  };
+
+  if (m.type === "measure-length") {
+    let cur = 0;
+    for (let i = 1; i < m.points.length; i++) {
+      cur += segmentToRealInches(m.points[i - 1], m.points[i], cal);
+    }
+    cur *= sf;
+    if (!(cur > 1e-6)) return null;
+    const ratio = targetValue / cur;
+    const p0 = m.points[0];
+    const scaled = m.points.map((pt, i) =>
+      i === 0 ? { ...p0 } : { x: p0.x + (pt.x - p0.x) * ratio, y: p0.y + (pt.y - p0.y) * ratio },
+    );
+    return { ...m, points: compensateRotation(scaled) };
+  }
+
+  if (m.type === "dimension") {
+    const [a, b] = m.points;
+    const cur = segmentToRealInches(a, b, cal);
+    if (!(cur > 1e-6)) return null;
+    const ratio = targetValue / cur;
+    const newB = { x: a.x + (b.x - a.x) * ratio, y: a.y + (b.y - a.y) * ratio };
+    const nextPts: Point[] = [{ ...a }, newB];
+    if (m.points.length >= 3) {
+      const offPt = m.points[2];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const len = Math.hypot(dx, dy);
+      if (len > 1e-6) {
+        const nx = -dy / len;
+        const ny = dx / len;
+        const dist = (offPt.x - a.x) * nx + (offPt.y - a.y) * ny;
+        const midX = (a.x + newB.x) / 2;
+        const midY = (a.y + newB.y) / 2;
+        nextPts.push({ x: midX + nx * dist, y: midY + ny * dist });
+      } else {
+        nextPts.push({ ...offPt });
+      }
+    }
+    return { ...m, points: compensateRotation(nextPts) };
+  }
+
+  if (m.type === "measure-radius") {
+    const [a, b] = m.points;
+    const rx = Math.abs(b.x - a.x) / 2;
+    const ry = Math.abs(b.y - a.y) / 2;
+    const cur = Math.max(rx * realInchesPerPtX(cal), ry * realInchesPerPtY(cal));
+    if (!(cur > 1e-6)) return null;
+    const ratio = targetValue / cur;
+    const cx = (a.x + b.x) / 2;
+    const cy = (a.y + b.y) / 2;
+    return {
+      ...m,
+      points: [
+        { x: cx + (a.x - cx) * ratio, y: cy + (a.y - cy) * ratio },
+        { x: cx + (b.x - cx) * ratio, y: cy + (b.y - cy) * ratio },
+      ],
+    };
+  }
+
+  return null;
+}

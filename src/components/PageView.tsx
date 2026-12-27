@@ -53,8 +53,15 @@ import {
   calibrationAt,
   calibrationForMarkup,
   calibrationForPage,
+  computeMeasurement,
   formatArea,
   formatLength,
+  hasMeasurementLabel,
+  hitTestMeasurementLabel,
+  measurementLabel,
+  measurementLabelPlacement,
+  parseTypedLength,
+  resizeLengthMarkup,
   resolveSketchUnit,
   segmentToRealInches,
   sketchPointsPerUnitXY,
@@ -107,7 +114,7 @@ import { allSpacesOf } from "../core/spaces";
 import { flagBoxSize, nextFlagTitle } from "../core/flags";
 import { adaptColorForDarkWorkspace, drawPhotoOverlay, normalizeDarkBg, type PhotoQuad } from "../core/workspaceDark";
 import { getCachedPagePhotoQuads, loadPagePhotoQuads } from "../core/workspaceDarkPhotos";
-import type { Calibration, PdfFormField } from "../types";
+import type { Calibration, LengthUnit, PdfFormField } from "../types";
 
 interface Gesture {
   kind: "move" | "resize" | "rotate" | "vertex" | "curve" | "label" | "rubber" | "draw" | "lasso" | "pan" | "multipoint" | "ink";
@@ -120,6 +127,8 @@ interface Gesture {
   vertexId?: string;
   /** Edge index key when dragging a quadratic Bezier curve control handle. */
   curveEdge?: string;
+  /** Pointer offset from label baseline anchor so Shift+drag glides without jumping. */
+  labelGrabOffset?: Point;
   /** Set when dragging a region for AutoMark / Slip-Sheet / VisualSearch. */
   regionPick?: boolean;
   /** Set when drawing a temporary Dynamic Fill boundary wall. */
@@ -469,6 +478,19 @@ function PageViewImpl({
   const [gesture, setGesture] = useState<Gesture | null>(null);
   const gestureRef = useRef<Gesture | null>(null);
   const [textEdit, setTextEdit] = useState<TextEdit | null>(null);
+  /** Inline editor for double-clicking a length/radius readout (resizes) or dimension readout (overrides text). */
+  const [lengthEdit, setLengthEdit] = useState<{
+    id: string;
+    mode: "resize" | "override-text";
+    x: number;
+    y: number;
+    value: string;
+    initialValue: string;
+    fallbackUnit: LengthUnit;
+    calibrated: boolean;
+  } | null>(null);
+  const lengthInputRef = useRef<HTMLInputElement>(null);
+  const lengthCancelRef = useRef(false);
   /** the edit last committed — see `commitTextEdit` */
   const committedEdit = useRef<TextEdit | null>(null);
   const [vertexEditId, setVertexEditId] = useState<string | null>(null);
@@ -1573,6 +1595,30 @@ function PageViewImpl({
     [findSnap, showSnap, prefs.snapEnabled],
   );
 
+  /** Hit-test any visible measurement markup's readout label at `p` (preferring selected markups). */
+  const hitMeasurementLabelAt = useCallback(
+    (p: Point, preferSelected = true): Markup | null => {
+      if (!showMeasurements) return null;
+      const pad = 5 / scaleRef.current + 3;
+      const selIds = preferSelected ? useDocStore.getState().selection : [];
+      if (selIds.length > 0) {
+        const selSet = new Set(selIds);
+        for (let i = pageMarkups.length - 1; i >= 0; i--) {
+          const m = pageMarkups[i];
+          if (!selSet.has(m.id) || !hasMeasurementLabel(m)) continue;
+          if (hitTestMeasurementLabel(m, p, doc.calibrations, prefs, pad)) return m;
+        }
+      }
+      for (let i = pageMarkups.length - 1; i >= 0; i--) {
+        const m = pageMarkups[i];
+        if (!hasMeasurementLabel(m)) continue;
+        if (hitTestMeasurementLabel(m, p, doc.calibrations, prefs, pad)) return m;
+      }
+      return null;
+    },
+    [pageMarkups, doc.calibrations, prefs, showMeasurements],
+  );
+
   const hitMarkup = useCallback(
     (p: Point, preferSelected = false): Markup | null => {
       const tol = 3 / scaleRef.current + 2;
@@ -1626,14 +1672,19 @@ function PageViewImpl({
           if (selCands.length > 0) {
             const selHit = pickBest(selCands, false);
             if (selHit) return selHit;
+            // Also allow clicking directly on the already-selected markup's readout label.
+            const selLabelHit = hitMeasurementLabelAt(p, true);
+            if (selLabelHit && selSet.has(selLabelHit.id)) return selLabelHit;
           }
         }
       }
 
       const cands = pageSpatialIndex ? pageSpatialIndex.queryPointRev(p, tol) : null;
-      return cands ? pickBest(cands, false) : pickBest(pageMarkups, true);
+      const geomHit = cands ? pickBest(cands, false) : pickBest(pageMarkups, true);
+      if (geomHit) return geomHit;
+      return hitMeasurementLabelAt(p, preferSelected);
     },
-    [pageMarkups, pageSpatialIndex],
+    [pageMarkups, pageSpatialIndex, hitMeasurementLabelAt],
   );
 
   /**
@@ -1806,6 +1857,91 @@ function PageViewImpl({
   );
 
   // ---------- text editing ----------
+  // Auto-focus and select all text when the inline length editor opens.
+  useEffect(() => {
+    if (!lengthEdit) return;
+    lengthCancelRef.current = false;
+    const el = lengthInputRef.current;
+    if (el) {
+      el.focus();
+      el.select();
+    }
+  }, [lengthEdit?.id]);
+
+  // Close inline length editor if switching tools.
+  useEffect(() => {
+    if (tool !== "select" && lengthEdit) setLengthEdit(null);
+  }, [tool, lengthEdit]);
+
+  const openLengthEditor = useCallback(
+    (m: Markup) => {
+      if (m.locked || m.points.length < 2) return;
+      if (m.type !== "measure-length" && m.type !== "dimension" && m.type !== "measure-radius") return;
+      const d = useDocStore.getState().docs.find((x) => x.id === doc.id) ?? doc;
+      const curPrefs = useAppStore.getState().preferences;
+      const place = measurementLabelPlacement(m, d.calibrations, curPrefs);
+      const res = computeMeasurement(m, d.calibrations, curPrefs);
+      const anchorLocal = place?.at ?? centroid(m.points);
+      const anchorWorld = toWorldPoints(m, [anchorLocal])[0];
+      const sc = scaleRef.current;
+      let initial = place?.text ?? "";
+      if (m.type === "measure-radius") initial = initial.replace(/^R\s+/i, "");
+      if (m.type !== "dimension" || !m.text?.trim()) {
+        initial = initial.replace(/\s*\(no scale\)\s*$/i, "").trim();
+      }
+      setLengthEdit({
+        id: m.id,
+        mode: m.type === "dimension" ? "override-text" : "resize",
+        x: anchorWorld.x * sc,
+        y: (anchorWorld.y - (place?.ascent ?? 10) * 0.45) * sc,
+        value: initial,
+        initialValue: initial,
+        fallbackUnit: curPrefs.defaultUnit,
+        calibrated: !!res?.calibrated,
+      });
+    },
+    [doc],
+  );
+
+  const commitLengthEdit = useCallback(
+    (rawValue: string) => {
+      const ed = lengthEdit;
+      setLengthEdit(null);
+      if (!ed) return;
+      const trimmed = rawValue.trim();
+      const ds = useDocStore.getState();
+      const d = ds.docs.find((x) => x.id === doc.id);
+      const m = d?.markups.find((x) => x.id === ed.id);
+      if (!d || !m || m.locked) return;
+
+      if (ed.mode === "override-text") {
+        // Leaving an unedited auto-measured dimension untouched keeps it live-measured.
+        if (trimmed === ed.initialValue && !m.text?.trim()) return;
+        if (trimmed === (m.text ?? "").trim()) return;
+        ds.updateMarkup(d.id, m.id, { text: trimmed });
+        setStatus(
+          trimmed
+            ? `Dimension text set to “${trimmed}” (geometry unchanged) — clear text to restore measured value`
+            : "Dimension text reset to measured value",
+        );
+        return;
+      }
+
+      if (!trimmed || trimmed === ed.initialValue) return;
+      const target = parseTypedLength(trimmed, ed.fallbackUnit, ed.calibrated);
+      if (target == null) {
+        setStatus('Invalid length — type a number like 500, 500 mm, 0.5 m, or 2\'-6"');
+        return;
+      }
+      const resized = resizeLengthMarkup(m, target, d.calibrations);
+      if (!resized) return;
+      ds.updateMarkup(d.id, m.id, { points: resized.points });
+      const newLabel = measurementLabel(resized, d.calibrations, useAppStore.getState().preferences);
+      setStatus(`Resized measurement to ${newLabel || trimmed} — Ctrl+Z undoes it`);
+    },
+    [lengthEdit, doc.id, setStatus],
+  );
+
   const openTextEditor = useCallback(
     (m: Markup) => {
       let x = 0,
@@ -1940,8 +2076,12 @@ function PageViewImpl({
    * render before the commit wrote the old text back over what was typed.
    */
   const settleTextEdit = (): OpenDoc => {
-    if (!textEdit) return doc;
-    commitTextEdit();
+    if (!textEdit && !lengthEdit) return doc;
+    if (lengthEdit) {
+      lengthCancelRef.current = true;
+      commitLengthEdit(lengthEdit.value);
+    }
+    if (textEdit) commitTextEdit();
     return useDocStore.getState().docs.find((d) => d.id === doc.id) ?? doc;
   };
 
@@ -2300,9 +2440,20 @@ function PageViewImpl({
     }
 
     if (tool === "select") {
-      // Shift+click on the selected polygon-type markup inserts a node on its
-      // edge even when another markup covers that edge.
+      // Shift+click & drag directly on any measurement number repositions that
+      // label freely (Bluebeam-style Shift+drag caption move).
       if (e.shiftKey && !e.altKey) {
+        const labelHit = hitMeasurementLabelAt(p, true);
+        if (labelHit && !labelHit.locked) {
+          setCycle(null);
+          setCycleHover(null);
+          if (!selection.includes(labelHit.id)) store.setSelection([labelHit.id]);
+          startLabelDrag(e, labelHit, true);
+          setStatus("Drag measurement label to reposition · right-click → Reset Measurement Label Position to restore");
+          return;
+        }
+        // Shift+click on the selected polygon-type markup inserts a node on its
+        // edge even when another markup covers that edge.
         const selHit = hitMarkup(p, true);
         if (
           selHit &&
@@ -2896,8 +3047,9 @@ function PageViewImpl({
     const g = gestureRef.current;
     if (g?.frozen) return; // a finished calibration line, waiting on its dialog
     // Shift locks the gesture to the principal axes (a square for box tools),
-    // measured from whatever the gesture is anchored on.
-    if (g && e.shiftKey) {
+    // measured from whatever the gesture is anchored on — except when Shift+dragging
+    // a measurement label, where Shift initiated the free 360° reposition.
+    if (g && e.shiftKey && g.kind !== "label") {
       const anchor = gestureAnchor(g);
       if (anchor) p = constrainOrtho(anchor, p, squareTool(g));
     }
@@ -3058,9 +3210,10 @@ function PageViewImpl({
     if (g.kind === "label" && g.vertexId != null) {
       const owner = pageMarkups.find((x) => x.id === g.vertexId);
       const sp = owner ? toLocalPoint(owner, p) : p;
+      const off = g.labelGrabOffset ?? { x: 0, y: 0 };
       const m = liveMarkup(g.vertexId);
       if (!m) return;
-      stageDrag([{ ...m, labelPos: sp }]);
+      stageDrag([{ ...m, labelPos: { x: sp.x - off.x, y: sp.y - off.y } }]);
       return;
     }
 
@@ -3547,7 +3700,7 @@ function PageViewImpl({
       return;
     }
     const p = toPoint(e as unknown as React.PointerEvent);
-    const hit = hitMarkup(p, true);
+    const hit = hitMeasurementLabelAt(p, true) ?? hitMarkup(p, true);
     if (!hit) {
       setVertexEditId(null);
       return;
@@ -3618,6 +3771,11 @@ function PageViewImpl({
       } else {
         openTextEditor(hit);
       }
+      return;
+    }
+    if ((hit.type === "measure-length" || hit.type === "dimension" || hit.type === "measure-radius") && !hit.locked && hit.points.length >= 2) {
+      useDocStore.getState().setSelection([hit.id]);
+      openLengthEditor(hit);
       return;
     }
     if (VERTEX_EDIT_TYPES.includes(hit.type)) {
@@ -3967,15 +4125,42 @@ function PageViewImpl({
         : []),
       ...(m.type.startsWith("measure-") || m.type === "dimension" || m.type === "dynamic-fill"
         ? [
+            ...(m.type === "measure-length" || m.type === "dimension" || m.type === "measure-radius"
+              ? [
+                  {
+                    label:
+                      m.type === "dimension"
+                        ? "Edit Dimension Text…"
+                        : m.type === "measure-radius"
+                          ? "Edit Radius…"
+                          : "Edit Length…",
+                    disabled: m.locked,
+                    onClick: () => openLengthEditor(m),
+                  },
+                  ...(m.type === "dimension" && m.text?.trim()
+                    ? [
+                        {
+                          label: "Reset Dimension Text to Measured",
+                          disabled: m.locked,
+                          onClick: () => {
+                            store.updateMarkup(doc.id, m.id, { text: "" });
+                            setStatus("Dimension text reset to measured value");
+                          },
+                        },
+                      ]
+                    : []),
+                ]
+              : []),
             {
               label: m.labelPos ? "Reset Measurement Label Position" : "Detach Measurement Label",
               onClick: () => {
                 if (m.labelPos) {
                   store.updateMarkup(doc.id, m.id, { labelPos: undefined });
                 } else {
-                  const ctr = centroid(m.points);
-                  store.updateMarkup(doc.id, m.id, { labelPos: { x: ctr.x + 28, y: ctr.y - 24 } });
-                  setStatus("Measurement label detached — drag the purple handle beside the label to reposition");
+                  const place = measurementLabelPlacement(m, doc.calibrations, prefs);
+                  const base = place?.at ?? centroid(m.points);
+                  store.updateMarkup(doc.id, m.id, { labelPos: { x: base.x + 20, y: base.y - 16 } });
+                  setStatus("Measurement label detached — Shift+drag the number (or drag the purple handle) to reposition");
                 }
               },
             },
@@ -4328,16 +4513,26 @@ function PageViewImpl({
     gestureRef.current = g;
   };
 
-  const startLabelDrag = (e: React.PointerEvent, m: Markup) => {
+  const startLabelDrag = (e: React.PointerEvent, m: Markup, preserveGrabOffset = false) => {
     e.stopPropagation();
-    const doc = settleTextEdit();
+    const docNow = settleTextEdit();
     (e.target as Element).setPointerCapture?.(e.pointerId);
+    const p = toPoint(e);
+    let labelGrabOffset: Point | undefined;
+    if (preserveGrabOffset) {
+      const place = measurementLabelPlacement(m, docNow.calibrations, useAppStore.getState().preferences);
+      if (place) {
+        const lp = toLocalPoint(m, p);
+        labelGrabOffset = { x: lp.x - place.at.x, y: lp.y - place.at.y };
+      }
+    }
     const g: Gesture = {
       kind: "label",
-      start: toPoint(e),
-      cur: toPoint(e),
-      before: doc.markups,
+      start: p,
+      cur: p,
+      before: docNow.markups,
       vertexId: m.id,
+      labelGrabOffset,
     };
     setGesture(g);
     gestureRef.current = g;
@@ -5565,6 +5760,65 @@ function PageViewImpl({
             gestureRef.current = null;
           }}
         />
+      )}
+      {lengthEdit && (
+        <div
+          style={{
+            position: "absolute",
+            left: Math.max(8, Math.min(cssW - 140, lengthEdit.x - 62)),
+            top: Math.max(8, Math.min(cssH - 34, lengthEdit.y - 14)),
+            zIndex: 25,
+          }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
+          <input
+            ref={lengthInputRef}
+            type="text"
+            value={lengthEdit.value}
+            title={
+              lengthEdit.mode === "override-text"
+                ? "Enter custom dimension text (geometry unchanged) · clear to restore measured value · Enter to apply · Esc to cancel"
+                : `Enter new length (e.g. 500, 0.5 m, 2'-6") · Enter to apply · Esc to cancel`
+            }
+            placeholder={lengthEdit.mode === "override-text" ? "Auto (measured)" : undefined}
+            aria-label={lengthEdit.mode === "override-text" ? "Edit dimension text" : "Edit measurement length"}
+            style={{
+              width: 124,
+              padding: "3px 6px",
+              fontSize: 12,
+              fontWeight: 600,
+              textAlign: "center",
+              borderRadius: 4,
+              border: "2px solid var(--accent, #2563eb)",
+              background: workspaceDark ? "#0f172a" : "#ffffff",
+              color: workspaceDark ? "#f8fafc" : "#0f172a",
+              boxShadow: "0 4px 14px rgba(0,0,0,0.28)",
+              outline: "none",
+            }}
+            onChange={(e) => setLengthEdit((cur) => (cur ? { ...cur, value: e.target.value } : null))}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Enter") {
+                e.preventDefault();
+                lengthCancelRef.current = true;
+                commitLengthEdit(e.currentTarget.value);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                lengthCancelRef.current = true;
+                setLengthEdit(null);
+                setStatus("Length edit cancelled");
+              }
+            }}
+            onBlur={(e) => {
+              if (lengthCancelRef.current) {
+                lengthCancelRef.current = false;
+                return;
+              }
+              commitLengthEdit(e.currentTarget.value);
+            }}
+          />
+        </div>
       )}
       {textEdit && inPlaceEdit && (
         <ParaEditor

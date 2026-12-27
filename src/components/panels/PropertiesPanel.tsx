@@ -87,8 +87,8 @@ const HATCH_TYPES: string[] = [
 /** Open-ended line tools — measure-length is one of them, so it gets the same adornments. */
 const ENDING_TYPES: string[] = ["line", "polyline", "dimension", "leader", "arc", "measure-length", "measure-polylength"];
 const FONT_TYPES: string[] = [
-  "textbox", "callout", "note", "stamp", "flag", "dimension", "measure-length", "measure-area",
-  "measure-perimeter", "measure-volume", "measure-count", "measure-angle", "measure-radius", "dynamic-fill",
+  "textbox", "callout", "note", "stamp", "flag", "dimension", "measure-length", "measure-polylength",
+  "measure-area", "measure-perimeter", "measure-volume", "measure-count", "measure-angle", "measure-radius", "dynamic-fill",
 ];
 const NO_LINEWORK: string[] = ["image", "snapshot", "note", "highlight", "measure-count", "flag"];
 /** Markups that are entirely a picture: stroke and line style have nothing to act on. */
@@ -412,7 +412,7 @@ function AppearanceRows({
             <NumberField
               min={0}
               max={96}
-              step={0.25}
+              step={0.1}
               title="Leader line weight, independent of the text box — 0 for no leader"
               value={v.leaderWidth ?? v.lineWidth}
               onChange={(n) => apply({ leaderWidth: n })}
@@ -1112,6 +1112,17 @@ function SelectionView({ sel, docId }: { sel: Markup[]; docId: string }) {
       {first.type.startsWith("measure-") || first.type === "dimension" || first.type === "dynamic-fill" ? (
         <div className="prop-static">Measurement: <b>{measurementLabel(first, doc.calibrations, prefs)}</b></div>
       ) : null}
+      {!mixedType && first.type === "dimension" && (
+        <Row label="Dim Text">
+          <input
+            type="text"
+            value={first.text ?? ""}
+            placeholder="Auto (measured)"
+            title="Overwrite the displayed dimension text without resizing the line. Leave blank to show the measured value."
+            onChange={(e) => apply({ text: e.target.value })}
+          />
+        </Row>
+      )}
       {(first.replies?.length || first.captures?.length) ? (
         <div className="prop-static">
           💬 {first.replies?.length ?? 0} replies · 📷 {first.captures?.length ?? 0} site photos

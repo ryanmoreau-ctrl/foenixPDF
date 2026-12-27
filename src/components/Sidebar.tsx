@@ -19,6 +19,7 @@ const SpacesPanel = lazy(() => import("./panels/SpacesPanel").then((m) => ({ def
 const SetsPanel = lazy(() => import("./panels/SetsPanel").then((m) => ({ default: m.SetsPanel })));
 const FormsSignaturesPanel = lazy(() => import("./panels/FormsSignaturesPanel").then((m) => ({ default: m.FormsSignaturesPanel })));
 const StudioPanel = lazy(() => import("./panels/StudioPanel").then((m) => ({ default: m.StudioPanel })));
+const AgentPanel = lazy(() => import("./panels/AgentPanel").then((m) => ({ default: m.AgentPanel })));
 
 /**
  * The panels, as their tabs name them. Each tab's icon is its panel command's
@@ -41,6 +42,7 @@ export const PANELS: { id: SidebarPanel; label: string }[] = [
   { id: "sets", label: "Drawing Sets" },
   { id: "forms", label: "Forms, Signatures & 3D" },
   { id: "studio", label: "Studio Collaboration" },
+  { id: "agent", label: "AI Agent" },
 ];
 
 /** One dock side (left or right): a vertical tab strip plus the open panel's body. */
@@ -182,6 +184,7 @@ export function Sidebar({ side }: { side: DockSide }) {
             {panel === "sets" && <SetsPanel />}
             {panel === "forms" && <FormsSignaturesPanel />}
             {panel === "studio" && <StudioPanel />}
+            {panel === "agent" && <AgentPanel />}
           </Suspense>
         )}
       </div>

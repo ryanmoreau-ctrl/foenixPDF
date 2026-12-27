@@ -1,5 +1,8 @@
 // Main library entry: modules, state, and Tauri command registration.
 mod annotate;
+pub mod agent_bridge;
+pub mod agent_cli;
+pub mod agent_tools;
 pub mod api;
 mod batch;
 pub mod btx;
@@ -185,6 +188,13 @@ pub fn run() {
         std::process::exit(code);
     }
 
+    // Headless LLM Agent CLI & MCP stdio server (`foenixpdf --mcp`,
+    // `foenixpdf --agent-guide`, `foenixpdf agent <cmd>`): exit cleanly before
+    // any GUI/window or single-instance handoff starts.
+    if let Some(code) = agent_cli::cli(&cli_args) {
+        std::process::exit(code);
+    }
+
     #[cfg(target_os = "linux")]
     linux_webkit_workarounds();
 
@@ -237,6 +247,7 @@ pub fn run() {
         .manage(windows::SharedClip::default())
         .manage(studio::StudioManager::default())
         .manage(api::LocalApiManager::default())
+        .manage(agent_bridge::AgentProcessManager::default())
         .on_window_event(windows::on_window_event)
         .invoke_handler(tauri::generate_handler![
             windows::tear_off_tab,
@@ -308,6 +319,16 @@ pub fn run() {
             api::start_local_api,
             api::stop_local_api,
             api::local_api_status,
+            agent_tools::agent_render_open_page,
+            agent_tools::agent_open_page_text,
+            agent_tools::agent_open_search_text,
+            agent_tools::agent_get_guide_info,
+            agent_cli::agent_install_skills,
+            agent_bridge::agent_llm_turn,
+            agent_bridge::agent_test_provider,
+            agent_bridge::agent_detect_clis,
+            agent_bridge::agent_run_cli,
+            agent_bridge::agent_cancel_cli,
             threed::parse_3d_model,
             threed::export_3d_obj,
             headers::apply_header_footer,

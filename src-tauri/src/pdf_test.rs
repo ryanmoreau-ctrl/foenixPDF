@@ -4978,4 +4978,104 @@ mod tests {
         assert_eq!(p0_del[1], p0_reord[2]);
         let _ = std::fs::remove_file(&saved);
     }
+
+    #[test]
+    fn measurement_label_font_size_style_and_reposition_save_cleanly() {
+        let dir = std::env::temp_dir().join("foenix_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("meas_label_src.pdf");
+        let out = dir.join("meas_label_out.pdf");
+        std::fs::write(&src, make_pdf(1)).unwrap();
+
+        let m = Markup {
+            id: "ml-1".into(),
+            kind: "measure-length".into(),
+            page: 0,
+            points: vec![Pt { x: 100.0, y: 200.0 }, Pt { x: 220.0, y: 200.0 }],
+            color: "#d9534f".into(),
+            line_width: 1.5,
+            font_size: 6.0,
+            font_family: "Courier".into(),
+            bold: true,
+            italic: true,
+            label_pos: Some(Pt { x: 260.0, y: 140.0 }),
+            layout_label: Some("500 mm".into()),
+            ..Default::default()
+        };
+        let payload = SavePayload { markups: vec![m], ..sample_payload() };
+        let doc = Document::load_mem(&std::fs::read(&src).unwrap()).unwrap();
+        apply_payload_and_save(doc, out.to_str().unwrap(), &payload, false).unwrap();
+
+        let saved = Document::load_mem(&std::fs::read(&out).unwrap()).unwrap();
+        let page_id = *saved.get_pages().get(&1).unwrap();
+        let annot = annots_of(&saved, page_id)
+            .into_iter()
+            .find(|d| matches!(d.get(b"NM"), Ok(Object::String(s, _)) if s == b"ml-1"))
+            .expect("measure-length annotation");
+
+        let ap = ap_content(&saved, &annot);
+        assert!(ap.contains("(500 mm) Tj"), "saved appearance paints measurement readout: {ap}");
+        assert!(
+            ap.contains(" 6 Tf") || ap.contains(" 6.0 Tf") || ap.contains(" 6.00 Tf"),
+            "small measurement font size (6pt) must not be clamped to 9pt: {ap}"
+        );
+        assert!(
+            !ap.contains("[3 2] 0 d"),
+            "repositioned measurement label must not draw a dashed leader through the text: {ap}"
+        );
+
+        // Verify the AP's Font resources resolve the used font name to Courier-BoldOblique
+        let ap_ref = annot.get(b"AP").unwrap().as_dict().unwrap().get(b"N").unwrap().as_reference().unwrap();
+        let ap_stream = saved.get_object(ap_ref).unwrap().as_stream().unwrap();
+        let res = ap_stream.dict.get(b"Resources").unwrap().as_dict().unwrap();
+        let fonts = res.get(b"Font").unwrap().as_dict().unwrap();
+        let has_courier_bi = fonts.iter().any(|(_, obj)| {
+            saved
+                .dereference(obj)
+                .ok()
+                .and_then(|(_, o)| o.as_dict().ok())
+                .and_then(|d| d.get(b"BaseFont").ok())
+                .and_then(|bf| bf.as_name().ok())
+                .map(|n| n == b"Courier-BoldOblique")
+                .unwrap_or(false)
+        });
+        assert!(has_courier_bi, "measurement label must use requested Courier Bold+Italic face: {fonts:?}");
+
+        // Annotation /Rect must cover the moved label at view (260, 140) => user (260, 652)
+        let r = rect_of(&annot);
+        assert!(r[2] >= 260.0, "right edge covers moved label x=260: {r:?}");
+        assert!(r[3] >= 792.0 - 140.0, "top edge covers moved label y=652: {r:?}");
+
+        // Dimension with custom text override keeps its geometry intact and paints the custom label
+        let dim = Markup {
+            id: "dim-ovr".into(),
+            kind: "dimension".into(),
+            page: 0,
+            points: vec![Pt { x: 80.0, y: 300.0 }, Pt { x: 200.0, y: 300.0 }],
+            color: "#d9534f".into(),
+            line_width: 1.5,
+            font_size: 8.0,
+            text: Some("500 TYP.".into()),
+            ..Default::default()
+        };
+        let payload2 = SavePayload { markups: vec![dim], ..sample_payload() };
+        let doc2 = Document::load_mem(&std::fs::read(&src).unwrap()).unwrap();
+        apply_payload_and_save(doc2, out.to_str().unwrap(), &payload2, false).unwrap();
+        let saved2 = Document::load_mem(&std::fs::read(&out).unwrap()).unwrap();
+        let page_id2 = *saved2.get_pages().get(&1).unwrap();
+        let annot2 = annots_of(&saved2, page_id2)
+            .into_iter()
+            .find(|d| matches!(d.get(b"NM"), Ok(Object::String(s, _)) if s == b"dim-ovr"))
+            .expect("dimension annotation");
+        let ap2 = ap_content(&saved2, &annot2);
+        assert!(ap2.contains("(500 TYP.) Tj"), "dimension custom text must paint into PDF appearance: {ap2}");
+        let (xmp2, _) = crate::pdf::read_xmp(&saved2).expect("xmp roundtrip");
+        let rt_dim = xmp2.markups.iter().find(|x| x.id == "dim-ovr").unwrap();
+        assert_eq!(rt_dim.text.as_deref(), Some("500 TYP."));
+        assert_eq!(rt_dim.points.len(), 2);
+        assert!((rt_dim.points[1].x - 200.0).abs() < 1e-6, "dimension geometry must remain unchanged");
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
 }

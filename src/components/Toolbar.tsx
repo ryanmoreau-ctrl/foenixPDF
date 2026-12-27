@@ -336,6 +336,14 @@ export function Icon({ name, size = 16 }: { name: string; size?: number }) {
       return <svg {...s}><rect x="2" y="2.5" width="12" height="11" rx="1" /><path d="M4.5 6h7M4.5 9.5h4" /><rect x="10" y="8.5" width="2" height="2" /></svg>;
     case "studio":
       return <svg {...s}><circle cx="5.5" cy="5.5" r="2.2" /><circle cx="11" cy="6.2" r="1.8" /><path d="M1.8 13.5a3.8 3.8 0 017.4 0M9.2 13.5a3 3 0 015 0" /></svg>;
+    case "agent":
+      // AI Agent: four-point sparkle star with secondary star — crisp in 16px light & dark rails.
+      return (
+        <svg {...s}>
+          <path d="M7.2 1.8L8.6 5.6L12.4 7L8.6 8.4L7.2 12.2L5.8 8.4L2 7L5.8 5.6Z" />
+          <path d="M12.5 10.2L13.1 11.9L14.8 12.5L13.1 13.1L12.5 14.8L11.9 13.1L10.2 12.5L11.9 11.9Z" />
+        </svg>
+      );
     case "hyperlink":
       return <svg {...s}><path d="M6.5 9.5l3-3M5 7L3.5 8.5a2.5 2.5 0 003.5 3.5L8.5 10.5M11 9l1.5-1.5A2.5 2.5 0 009 4L7.5 5.5" /></svg>;
     case "file-attachment":
@@ -1107,6 +1115,7 @@ export const Toolbar = React.memo(function Toolbar() {
       case "panel-sets": togglePanel("sets"); return;
       case "panel-forms": togglePanel("forms"); return;
       case "panel-studio": togglePanel("studio"); return;
+      case "panel-agent": togglePanel("agent"); return;
       case "markups-list": app.setMarkupsOpen(!app.markupsOpen); return;
 
       // Sketch to Scale
@@ -1200,6 +1209,7 @@ export const Toolbar = React.memo(function Toolbar() {
       case "panel-sets": return panelOpen("sets");
       case "panel-forms": return panelOpen("forms");
       case "panel-studio": return panelOpen("studio");
+      case "panel-agent": return panelOpen("agent");
       case "markups-list": return app.markupsOpen;
       case "sketch-line": return app.sketchMode && app.tool === "line";
       case "sketch-polyline": return app.sketchMode && app.tool === "polyline";

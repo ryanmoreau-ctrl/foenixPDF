@@ -43,7 +43,10 @@ export function cachedRenderBBox(m: Markup): BBox {
   let bb = renderBBoxCache.get(m);
   if (bb) return bb;
   const d = cachedDrawnBBox(m);
-  const labelPad = Math.max(24, (m.fontSize || 12) * 2.5, (m.lineWidth || 1) * 4);
+  const isMeasure = m.type.startsWith("measure-") || m.type === "dimension";
+  const labelPad = isMeasure
+    ? Math.max(48, (m.fontSize || 12) * 5, (m.lineWidth || 1) * 4)
+    : Math.max(24, (m.fontSize || 12) * 2.5, (m.lineWidth || 1) * 4);
   let minX = d.minX - labelPad;
   let minY = d.minY - labelPad;
   let maxX = d.maxX + labelPad;

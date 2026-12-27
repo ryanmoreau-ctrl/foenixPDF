@@ -2255,7 +2255,7 @@ fn paint_markup(
                     let (da, db, ea0, ea1, eb0, eb1) = witness_dimension_pdf(pts[0], pts[1], pts[2]);
                     // Witness / extension lines (thinner solid hairlines)
                     p.save_state();
-                    p.line_width((sw * 0.65).max(0.5));
+                    p.line_width((sw * 0.65).max(0.1));
                     p.op("[] 0 d");
                     p.moveto(ea0.0, ea0.1);
                     p.lineto(ea1.0, ea1.1);
@@ -3273,22 +3273,45 @@ pub fn drawn_text(m: &Markup) -> String {
     s
 }
 
+/// Whether a markup's measurement label draws in its own `font_family` / `bold` / `italic`
+/// (and therefore needs its face prepared by `pdf::prepared_fonts`).
+pub(crate) fn uses_label_font(m: &Markup) -> bool {
+    m.kind != "measure-count"
+        && (m.kind.starts_with("measure-") || m.kind == "dimension" || m.kind == "dynamic-fill")
+}
+
+/// Text whose glyphs must be subsetted for a measurement label font.
+pub(crate) fn label_font_text(m: &Markup) -> String {
+    if let Some(lbl) = &m.layout_label {
+        if !lbl.is_empty() {
+            return lbl.clone();
+        }
+    }
+    if m.kind == "dimension" {
+        if let Some(txt) = m.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return txt.to_string();
+        }
+    }
+    "0123456789.,'\"-/° ()mftincmyardpt²³R#".into()
+}
+
 /// Whether a markup shows `label` beside it, as MarkupSvg does: the measures,
 /// a dimension and a dynamic fill. Not a count — its number is in its disc, and
 /// the screen puts nothing over it; the file used to add a "#N" there too.
 fn draws_label(m: &Markup, label: &str) -> bool {
-    !label.is_empty()
-        && m.kind != "measure-count"
-        && (m.kind.starts_with("measure-") || m.kind == "dimension" || m.kind == "dynamic-fill")
+    !label.is_empty() && uses_label_font(m)
 }
 
-/// The size a measurement label is lettered at — MarkupSvg's `max(9, 0.9 × size)`.
+/// The size a measurement label is lettered at — matches `measurementLabelFontSize`.
 fn label_size(m: &Markup) -> f64 {
-    (m.font_size * 0.9).max(9.0)
+    let raw = if m.font_size.is_finite() && m.font_size > 0.0 { m.font_size } else { 12.0 };
+    raw.max(3.0)
 }
 
-/// The white a label is set on — the screen's `stroke-width` 3 under it.
-const LABEL_HALO: f64 = 3.0;
+/// White halo stroke width under a measurement label — matches `measurementLabelHalo`.
+fn label_halo(size: f64) -> f64 {
+    (size * 0.25).clamp(1.2, 3.0)
+}
 
 /// `pathMidpoint` in MarkupSvg: the point half-way along a polyline, and the
 /// direction of the segment it falls on.
@@ -3329,21 +3352,34 @@ fn label_place(m: &Markup) -> Option<(Pt, f64)> {
             if !(-90.0..=90.0).contains(&deg) {
                 deg += 180.0;
             }
-            let off = (m.font_size * 0.45 + m.line_width.max(0.25)).max(5.0);
+            let off = (label_size(m) * 0.45 + m.line_width.max(0.25)).max(4.0);
             let r = deg.to_radians();
             Some((Pt { x: mid.x + r.sin() * off, y: mid.y - r.cos() * off }, deg))
         }
         "dimension" => {
             let (a, b) = (pts.first()?, pts.get(1)?);
+            let (mut da, mut db) = (a.clone(), b.clone());
             if let Some(off_pt) = pts.get(2) {
                 let dx = b.x - a.x;
                 let dy = b.y - a.y;
-                let len = dx.hypot(dy).max(1e-6);
-                let (nx, ny) = (-dy / len, dx / len);
-                let signed = (off_pt.x - a.x) * nx + (off_pt.y - a.y) * ny;
-                return Some((Pt { x: (a.x + b.x) / 2.0 + nx * signed, y: (a.y + b.y) / 2.0 + ny * signed - 5.0 }, 0.0));
+                let len = dx.hypot(dy);
+                if len > 0.5 {
+                    let (nx, ny) = (-dy / len, dx / len);
+                    let signed = (off_pt.x - a.x) * nx + (off_pt.y - a.y) * ny;
+                    if signed.abs() > 2.0 {
+                        da = Pt { x: a.x + nx * signed, y: a.y + ny * signed };
+                        db = Pt { x: b.x + nx * signed, y: b.y + ny * signed };
+                    }
+                }
             }
-            Some((Pt { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0 - 5.0 }, 0.0))
+            let (mid, angle) = path_midpoint(&[da, db]);
+            let mut deg = angle.to_degrees();
+            if !(-90.0..=90.0).contains(&deg) {
+                deg += 180.0;
+            }
+            let off = (label_size(m) * 0.45 + m.line_width.max(0.25)).max(4.0);
+            let r = deg.to_radians();
+            Some((Pt { x: mid.x + r.sin() * off, y: mid.y - r.cos() * off }, deg))
         }
         _ => {
             let x = pts.iter().map(|p| p.x).sum::<f64>() / pts.len() as f64;
@@ -3357,24 +3393,26 @@ fn label_place(m: &Markup) -> Option<(Pt, f64)> {
 fn label_corners(m: &Markup, label: &str, fonts: &FontSet) -> Vec<Pt> {
     let Some((at, deg)) = label_place(m) else { return Vec::new() };
     let size = label_size(m);
-    let half = fonts.helvetica(false, false).width(label, size) / 2.0 + LABEL_HALO / 2.0;
-    // Helvetica's FontBBox runs from 0.225 below the baseline to 0.931 above
-    let (top, bottom) = (-0.931 * size - LABEL_HALO / 2.0, 0.225 * size + LABEL_HALO / 2.0);
+    let halo = label_halo(size);
+    let half = fonts.face(m).width(label, size) / 2.0 + halo / 2.0;
+    // FontBBox runs roughly from 0.225 below the baseline to 0.931 above
+    let (top, bottom) = (-0.931 * size - halo / 2.0, 0.225 * size + halo / 2.0);
     [(-half, top), (half, top), (-half, bottom), (half, bottom)]
         .iter()
         .map(|&(dx, dy)| rotate_view(&Pt { x: at.x + dx, y: at.y + dy }, &at, deg))
         .collect()
 }
 
-/// The measurement label, where and as the screen draws it (`label_place`):
-/// Helvetica, centred, on a white halo, in the page-as-displayed frame.
+/// The measurement label, where and as the screen draws it (`label_place`),
+/// in the markup's own font family, weight, slant, and size on a white halo.
 fn paint_label(m: &Markup, p: &mut Painter, geom: &Geom, fonts: &FontSet, label: &str) {
     if !draws_label(m, label) {
         return;
     }
     let Some((at, deg)) = label_place(m) else { return };
-    let face = fonts.helvetica(false, false);
+    let face = fonts.face(m);
     let size = label_size(m);
+    let halo = label_halo(size);
     // the view frame is y-up, so a turn clockwise on screen is anticlockwise in it
     let (sin, cos) = (-deg).to_radians().sin_cos();
     let (x, y) = up(&at);
@@ -3389,21 +3427,7 @@ fn paint_label(m: &Markup, p: &mut Painter, geom: &Geom, fonts: &FontSet, label:
     );
     p.save_state();
     p.op(&geom.view_cm);
-    // If measurement label was detached, draw a subtle leader line back to the measurement centroid
-    // (scoped in q/Q so the dashed pattern never leaks into `halo_text`'s white halo stroke!)
-    if m.label_pos.is_some() && !m.points.is_empty() {
-        let cx = m.points.iter().map(|pt| pt.x).sum::<f64>() / m.points.len() as f64;
-        let cy = m.points.iter().map(|pt| pt.y).sum::<f64>() / m.points.len() as f64;
-        p.save_state();
-        p.stroke_color(&m.color);
-        p.line_width(0.75);
-        p.op("[3 2] 0 d");
-        p.moveto(cx, -cy);
-        p.lineto(x, y);
-        p.stroke();
-        p.restore_state();
-    }
-    p.halo_text(&face, size, &tm, -face.width(label, size) / 2.0, label, &m.color, LABEL_HALO);
+    p.halo_text(&face, size, &tm, -face.width(label, size) / 2.0, label, &m.color, halo);
     p.restore_state();
 }
 
