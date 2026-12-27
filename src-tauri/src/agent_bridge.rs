@@ -975,14 +975,59 @@ fn is_non_chat_model_id(id: &str) -> bool {
         "realtime",
         "sora",
         "imagen",
+        "imagine-image",
+        "imagine-video",
         "veo-",
         "lyria",
         "aqa",
         "audio-preview",
         "computer-use",
+        "decision-",
+        "robotics-",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+}
+
+/// Extract the highest `(major, minor)` version pair appearing inside a model ID
+/// (e.g. `"gemini-4-neon"` -> `(4, 0)`, `"gemini-3.8-flash"` -> `(3, 8)`,
+/// `"claude-opus-5-6"` -> `(5, 6)`, `"gpt-6.3-astra"` -> `(6, 3)`).
+/// Avoids hardcoding specific generations so future releases sort to the top automatically.
+fn extract_version_tuple(id: &str) -> (u32, u32) {
+    let bytes = id.as_bytes();
+    let mut best = (0u32, 0u32);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            // Ignore 4-digit years / 8-digit datestamps like 20260501 or 0309
+            let len = i - start;
+            if len <= 2 {
+                let major: u32 = id[start..i].parse().unwrap_or(0);
+                let mut minor = 0u32;
+                if i + 1 < bytes.len() && (bytes[i] == b'.' || bytes[i] == b'-') && bytes[i + 1].is_ascii_digit() {
+                    let mstart = i + 1;
+                    let mut mend = mstart;
+                    while mend < bytes.len() && bytes[mend].is_ascii_digit() {
+                        mend += 1;
+                    }
+                    if mend - mstart <= 2 {
+                        minor = id[mstart..mend].parse().unwrap_or(0);
+                        i = mend;
+                    }
+                }
+                if (major, minor) > best {
+                    best = (major, minor);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    best
 }
 
 fn parse_google_models_response(v: &Value) -> Vec<ProviderModelOption> {
@@ -1020,36 +1065,40 @@ fn parse_google_models_response(v: &Value) -> Vec<ProviderModelOption> {
         };
         out.push(ProviderModelOption { id, label });
     }
+    // Sort dynamically by parsed version descending so new generations always rise to the top.
     out.sort_by(|a, b| {
-        let rank = |id: &str| -> u8 {
-            if id.starts_with("gemini-3") {
-                0
-            } else if id.starts_with("gemini-2.5") {
-                1
-            } else if id.starts_with("gemini-2.0") {
-                2
-            } else if id.starts_with("gemini-") {
-                3
-            } else {
-                4
-            }
+        let key = |id: &str| {
+            let lower = id.to_ascii_lowercase();
+            let is_gemini = lower.starts_with("gemini");
+            let ver = extract_version_tuple(&lower);
+            // Unversioned named Gemini aliases (e.g. `gemini-helium`, `gemini-pro-latest`)
+            // sit alongside the highest numeric generation rather than sinking below legacy v1/v2.
+            let eff_ver = if is_gemini && ver == (0, 0) { (99, 0) } else { ver };
+            let is_dated = lower.contains("-00") || lower.contains("-exp-") || lower.contains("-202");
+            (is_gemini, eff_ver, !is_dated)
         };
-        rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.id.cmp(&b.id))
+        key(&b.id).cmp(&key(&a.id)).then_with(|| a.id.cmp(&b.id))
     });
     out
 }
 
 fn parse_openai_or_anthropic_models_response(provider: &str, v: &Value) -> Vec<ProviderModelOption> {
-    let mut out = Vec::new();
+    struct Entry {
+        opt: ProviderModelOption,
+        created_num: i64,
+        created_str: String,
+        orig_idx: usize,
+    }
+    let mut entries = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let items = v
         .get("data")
         .and_then(|d| d.as_array())
         .or_else(|| v.get("models").and_then(|m| m.as_array()));
     let Some(arr) = items else {
-        return out;
+        return Vec::new();
     };
-    for item in arr {
+    for (idx, item) in arr.iter().enumerate() {
         let Some(id) = item
             .get("id")
             .or_else(|| item.get("name"))
@@ -1075,62 +1124,76 @@ fn parse_openai_or_anthropic_models_response(provider: &str, v: &Value) -> Vec<P
             Some(d) => format!("{d} ({id})"),
             None => id.to_string(),
         };
-        out.push(ProviderModelOption {
-            id: id.to_string(),
-            label,
+        let created_num = item.get("created").and_then(|c| c.as_i64()).unwrap_or(0);
+        let created_str = item
+            .get("created_at")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string();
+        entries.push(Entry {
+            opt: ProviderModelOption {
+                id: id.to_string(),
+                label,
+            },
+            created_num,
+            created_str,
+            orig_idx: idx,
         });
     }
-    if provider == "openrouter" {
-        out.sort_by(|a, b| {
-            let rank = |id: &str| -> u8 {
-                if id.starts_with("anthropic/") {
+
+    if provider == "anthropic" || provider == "claude" {
+        // Anthropic returns ISO `created_at` (newest-first); preserve descending order dynamically.
+        entries.sort_by(|a, b| {
+            b.created_str
+                .cmp(&a.created_str)
+                .then_with(|| extract_version_tuple(&b.opt.id).cmp(&extract_version_tuple(&a.opt.id)))
+                .then_with(|| a.orig_idx.cmp(&b.orig_idx))
+        });
+    } else if provider == "openrouter" {
+        // Group top frontier providers first, sorted newest-first by `created` timestamp & version.
+        entries.sort_by(|a, b| {
+            let fam_rank = |id: &str| -> u8 {
+                if id.starts_with("anthropic/")
+                    || id.starts_with("google/")
+                    || id.starts_with("openai/")
+                    || id.starts_with("x-ai/")
+                {
                     0
-                } else if id.starts_with("google/") {
+                } else if id.starts_with("qwen/")
+                    || id.starts_with("meta-llama/")
+                    || id.starts_with("deepseek/")
+                {
                     1
-                } else if id.starts_with("openai/") {
-                    2
-                } else if id.starts_with("x-ai/") {
-                    3
-                } else if id.starts_with("qwen/") || id.starts_with("meta-llama/") || id.starts_with("deepseek/") {
-                    4
                 } else {
-                    5
+                    2
                 }
             };
-            rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.id.cmp(&b.id))
+            fam_rank(&a.opt.id)
+                .cmp(&fam_rank(&b.opt.id))
+                .then_with(|| b.created_num.cmp(&a.created_num))
+                .then_with(|| extract_version_tuple(&b.opt.id).cmp(&extract_version_tuple(&a.opt.id)))
+                .then_with(|| a.opt.id.cmp(&b.opt.id))
         });
-        out.truncate(250);
-    } else if provider == "openai" {
-        out.sort_by(|a, b| {
-            let rank = |id: &str| -> u8 {
-                if id.starts_with("gpt-5") {
-                    0
-                } else if id.starts_with("gpt-4.1") {
-                    1
-                } else if id.starts_with("gpt-4o") {
-                    2
-                } else if id.starts_with("o4") || id.starts_with("o3") || id.starts_with("o1") {
-                    3
-                } else if id.starts_with("gpt-") {
-                    4
-                } else {
-                    5
-                }
-            };
-            rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.id.cmp(&b.id))
+        entries.truncate(250);
+    } else if provider != "custom" {
+        // OpenAI / Grok: sort dynamically by `created` timestamp descending, then parsed version descending.
+        entries.sort_by(|a, b| {
+            b.created_num
+                .cmp(&a.created_num)
+                .then_with(|| extract_version_tuple(&b.opt.id).cmp(&extract_version_tuple(&a.opt.id)))
+                .then_with(|| a.opt.id.cmp(&b.opt.id))
         });
-    } else if provider != "anthropic" {
-        out.sort_by(|a, b| a.id.cmp(&b.id));
     }
-    out
+
+    entries.into_iter().map(|e| e.opt).collect()
 }
 
 /// Fetch live available chat/vision models from the selected provider so users
-/// can pick from a dropdown instead of memorizing model IDs.
+/// always see the latest models from their account without hardcoded lists going stale.
 #[tauri::command]
 pub async fn agent_list_models(config: AgentProviderConfig) -> Result<Vec<ProviderModelOption>, String> {
     let prov = config.provider.to_lowercase();
-    if prov != "custom" && config.api_key.trim().is_empty() {
+    if prov != "custom" && prov != "openrouter" && config.api_key.trim().is_empty() {
         return Err(format!("Paste your {} API key first to load available models.", config.provider));
     }
     let client = http_client()?;
@@ -2896,15 +2959,17 @@ mod tests {
 
     #[test]
     fn list_models_parses_and_filters_providers() {
-        // Google Gemini: keeps generateContent models, strips `models/`, drops embeddings/imagen
+        // Google Gemini: keeps generateContent models, strips `models/`, drops embeddings/imagen,
+        // and dynamically sorts newest generations (e.g. v4 > v3.8 > v2.5) without hardcoded tiers.
         let (gem_url, _gem_rx) = spawn_mock_http(
             "200 OK",
             json!({
                 "models": [
                     { "name": "models/text-embedding-004", "displayName": "Text Embedding", "supportedGenerationMethods": ["embedContent"] },
                     { "name": "models/imagen-3.0-generate-002", "displayName": "Imagen 3", "supportedGenerationMethods": ["generateContent"] },
-                    { "name": "models/gemini-2.0-flash", "displayName": "Gemini 2.0 Flash", "supportedGenerationMethods": ["generateContent"] },
-                    { "name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro", "supportedGenerationMethods": ["generateContent"] }
+                    { "name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro", "supportedGenerationMethods": ["generateContent"] },
+                    { "name": "models/gemini-3.8-flash", "displayName": "Gemini 3.8 Flash", "supportedGenerationMethods": ["generateContent"] },
+                    { "name": "models/gemini-4-neon", "displayName": "Gemini 4 Neon", "supportedGenerationMethods": ["generateContent"] }
                 ]
             }),
         );
@@ -2916,16 +2981,16 @@ mod tests {
         }))
         .unwrap();
         let gem_ids: Vec<&str> = gem_models.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(gem_ids, vec!["gemini-2.5-pro", "gemini-2.0-flash"]);
-        assert_eq!(gem_models[0].label, "Gemini 2.5 Pro (gemini-2.5-pro)");
+        assert_eq!(gem_ids, vec!["gemini-4-neon", "gemini-3.8-flash", "gemini-2.5-pro"]);
+        assert_eq!(gem_models[0].label, "Gemini 4 Neon (gemini-4-neon)");
 
-        // Anthropic: reads data[].id + display_name
+        // Anthropic: sorts newest `created_at` first dynamically (e.g. Opus 5.6 > Sonnet 4.5)
         let (ant_url, _ant_rx) = spawn_mock_http(
             "200 OK",
             json!({
                 "data": [
-                    { "id": "claude-sonnet-4-5", "display_name": "Claude Sonnet 4.5" },
-                    { "id": "claude-haiku-4-5", "display_name": "Claude Haiku 4.5" }
+                    { "id": "claude-sonnet-4-5", "display_name": "Claude Sonnet 4.5", "created_at": "2025-09-29T00:00:00Z" },
+                    { "id": "claude-opus-5-6", "display_name": "Claude Opus 5.6", "created_at": "2026-11-10T00:00:00Z" }
                 ]
             }),
         );
@@ -2937,19 +3002,19 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(ant_models.len(), 2);
-        assert_eq!(ant_models[0].id, "claude-sonnet-4-5");
-        assert_eq!(ant_models[0].label, "Claude Sonnet 4.5 (claude-sonnet-4-5)");
+        assert_eq!(ant_models[0].id, "claude-opus-5-6");
+        assert_eq!(ant_models[0].label, "Claude Opus 5.6 (claude-opus-5-6)");
 
-        // OpenAI: drops whisper/embedding/tts, prioritizes gpt-5 / gpt-4.1
+        // OpenAI: drops whisper/embedding/tts, sorts newest `created` timestamp first dynamically
         let (oai_url, _oai_rx) = spawn_mock_http(
             "200 OK",
             json!({
                 "data": [
-                    { "id": "whisper-1" },
-                    { "id": "text-embedding-3-large" },
-                    { "id": "gpt-4o" },
-                    { "id": "gpt-5" },
-                    { "id": "gpt-4.1" }
+                    { "id": "whisper-1", "created": 1700000000 },
+                    { "id": "text-embedding-3-large", "created": 1700000000 },
+                    { "id": "gpt-4o", "created": 1715000000 },
+                    { "id": "gpt-6.3-astra", "created": 1790000000 },
+                    { "id": "gpt-5", "created": 1754524800 }
                 ]
             }),
         );
@@ -2961,7 +3026,7 @@ mod tests {
         }))
         .unwrap();
         let oai_ids: Vec<&str> = oai_models.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(oai_ids, vec!["gpt-5", "gpt-4.1", "gpt-4o"]);
+        assert_eq!(oai_ids, vec!["gpt-6.3-astra", "gpt-5", "gpt-4o"]);
 
         // Missing API key returns friendly error for cloud providers
         let err = tauri::async_runtime::block_on(agent_list_models(AgentProviderConfig {

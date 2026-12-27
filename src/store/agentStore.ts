@@ -40,94 +40,98 @@ export const API_PROVIDERS: ProviderMeta[] = [
     id: "google",
     label: "Google (Gemini)",
     shortLabel: "Google",
-    subtitle: "Gemini · Free tier",
-    defaultModel: "gemini-2.5-pro",
+    subtitle: "Gemini · AI Studio",
+    defaultModel: "gemini-4-neon",
     suggestedModels: [
-      { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro (Recommended)", recommended: true },
-      { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash — Fast & low cost" },
-      { id: "gemini-2.0-flash", label: "Gemini 2.0 Flash — Legacy fast" },
+      { id: "gemini-4-neon", label: "Gemini 4 Neon (gemini-4-neon)", recommended: true },
+      { id: "gemini-4-carbon", label: "Gemini 4 Carbon (gemini-4-carbon)" },
+      { id: "gemini-helium", label: "Gemini Helium (gemini-helium)" },
+      { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash (gemini-3.8-flash)" },
     ],
     defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
     keyPlaceholder: "AIza…",
     keyRequired: true,
     keyUrl: "https://aistudio.google.com/apikey",
     keyUrlLabel: "Get Google key ↗",
-    setupTip: "Free tier available in Google AI Studio. For Antigravity / Gemini Neon, use Subscription CLI → Antigravity CLI.",
+    setupTip: "Paste a Google AI Studio key (or use Subscription CLI → Antigravity CLI with your existing plan). Models auto-load from your account.",
   },
   {
     id: "anthropic",
     label: "Claude (Anthropic)",
     shortLabel: "Claude",
     subtitle: "Anthropic API",
-    defaultModel: "claude-sonnet-4-5",
+    defaultModel: "claude-sonnet-5-6",
     suggestedModels: [
-      { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5 (Recommended)", recommended: true },
-      { id: "claude-opus-4-1", label: "Claude Opus 4.1 — Deepest reasoning" },
-      { id: "claude-haiku-4-5", label: "Claude Haiku 4.5 — Fastest" },
+      { id: "claude-opus-5-6", label: "Claude Opus 5.6 (claude-opus-5-6)", recommended: true },
+      { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6 (claude-sonnet-5-6)" },
+      { id: "claude-haiku-5-5", label: "Claude Haiku 5.5 (claude-haiku-5-5)" },
+      { id: "claude-fable-5-2", label: "Claude Fable 5.2 (claude-fable-5-2)" },
     ],
     defaultBaseUrl: "https://api.anthropic.com",
     keyPlaceholder: "sk-ant-…",
     keyRequired: true,
     keyUrl: "https://console.anthropic.com/settings/keys",
     keyUrlLabel: "Get Claude key ↗",
-    setupTip: "Uses Anthropic API credits (for Claude Pro/Max, use Subscription CLI).",
+    setupTip: "Uses Anthropic API credits (for Claude Pro/Max, use Subscription CLI). Models auto-load from your account once key is pasted.",
   },
   {
     id: "openai",
     label: "OpenAI",
     shortLabel: "OpenAI",
-    subtitle: "ChatGPT API",
-    defaultModel: "gpt-4.1",
+    subtitle: "OpenAI API",
+    defaultModel: "gpt-6.1-terra",
     suggestedModels: [
-      { id: "gpt-4.1", label: "GPT-4.1 (Recommended)", recommended: true },
-      { id: "gpt-5", label: "GPT-5 — Flagship reasoning" },
-      { id: "gpt-4o", label: "GPT-4o — Fast multimodal" },
-      { id: "o4-mini", label: "o4-mini — Fast reasoning" },
+      { id: "gpt-6.3-astra", label: "GPT-6.3 Astra (gpt-6.3-astra)", recommended: true },
+      { id: "gpt-6.1-terra", label: "GPT-6.1 Terra (gpt-6.1-terra)" },
+      { id: "gpt-6.2-sol", label: "GPT-6.2 Sol (gpt-6.2-sol)" },
+      { id: "gpt-6-luna", label: "GPT-6 Luna (gpt-6-luna)" },
+      { id: "gpt-5", label: "GPT-5 (gpt-5)" },
     ],
     defaultBaseUrl: "https://api.openai.com/v1",
     keyPlaceholder: "sk-…",
     keyRequired: true,
     keyUrl: "https://platform.openai.com/api-keys",
     keyUrlLabel: "Get OpenAI key ↗",
-    setupTip: "Uses OpenAI API credits (for ChatGPT Plus/Pro, use Subscription CLI → Codex).",
+    setupTip: "Uses OpenAI API credits (for ChatGPT Plus/Pro, use Subscription CLI → Codex). Models auto-load from your account.",
   },
   {
     id: "grok",
     label: "Grok (xAI)",
     shortLabel: "Grok",
     subtitle: "xAI API",
-    defaultModel: "grok-3",
+    defaultModel: "grok-4.7",
     suggestedModels: [
-      { id: "grok-3", label: "Grok 3 (Recommended)", recommended: true },
-      { id: "grok-4", label: "Grok 4 — Flagship" },
-      { id: "grok-2-vision-1212", label: "Grok 2 Vision — Image analysis" },
+      { id: "grok-4.7", label: "Grok 4.7 (grok-4.7)", recommended: true },
+      { id: "grok-4.6", label: "Grok 4.6 (grok-4.6)" },
+      { id: "grok-4.5", label: "Grok 4.5 (grok-4.5)" },
+      { id: "grok-4.3", label: "Grok 4.3 (grok-4.3)" },
     ],
     defaultBaseUrl: "https://api.x.ai/v1",
     keyPlaceholder: "xai-…",
     keyRequired: true,
     keyUrl: "https://console.x.ai/",
     keyUrlLabel: "Get xAI key ↗",
-    setupTip: "Create an API key in the xAI Console and paste it below.",
+    setupTip: "Create an API key in the xAI Console and paste it below. Available models auto-load from your account.",
   },
   {
     id: "openrouter",
     label: "OpenRouter (Any Model)",
     shortLabel: "OpenRouter",
     subtitle: "300+ models, 1 key",
-    defaultModel: "anthropic/claude-sonnet-4.5",
+    defaultModel: "anthropic/claude-sonnet-5.6",
     suggestedModels: [
-      { id: "anthropic/claude-sonnet-4.5", label: "Claude Sonnet 4.5 (Recommended)", recommended: true },
-      { id: "google/gemini-2.5-pro", label: "Gemini 2.5 Pro — Drawings" },
-      { id: "openai/gpt-4.1", label: "GPT-4.1 — Vision & tools" },
-      { id: "x-ai/grok-3", label: "Grok 3" },
-      { id: "qwen/qwen2.5-vl-72b-instruct", label: "Qwen 2.5 VL 72B — Open vision" },
+      { id: "anthropic/claude-opus-5.6", label: "Claude Opus 5.6 (anthropic/claude-opus-5.6)", recommended: true },
+      { id: "anthropic/claude-sonnet-5.6", label: "Claude Sonnet 5.6 (anthropic/claude-sonnet-5.6)" },
+      { id: "google/gemini-4-neon", label: "Gemini 4 Neon (google/gemini-4-neon)" },
+      { id: "openai/gpt-6.3-astra", label: "GPT-6.3 Astra (openai/gpt-6.3-astra)" },
+      { id: "x-ai/grok-4.7", label: "Grok 4.7 (x-ai/grok-4.7)" },
     ],
     defaultBaseUrl: "https://openrouter.ai/api/v1",
     keyPlaceholder: "sk-or-v1-…",
     keyRequired: true,
     keyUrl: "https://openrouter.ai/keys",
     keyUrlLabel: "Get OpenRouter key ↗",
-    setupTip: "One key unlocks 300+ models — click Load my models to browse all.",
+    setupTip: "One key unlocks 300+ models — live catalog loads automatically.",
   },
   {
     id: "custom",
@@ -143,7 +147,7 @@ export const API_PROVIDERS: ProviderMeta[] = [
     defaultBaseUrl: "http://localhost:11434/v1",
     keyPlaceholder: "(optional for local Ollama / LM Studio)",
     keyRequired: false,
-    setupTip: "Point Base URL at Ollama (http://localhost:11434/v1), LM Studio (http://localhost:1234/v1), or any OpenAI-compatible server — no key required for local servers.",
+    setupTip: "Point Endpoint URL at Ollama (http://localhost:11434/v1), LM Studio (http://localhost:1234/v1), or any OpenAI-compatible server — click Refresh to load its models.",
   },
 ];
 
@@ -260,12 +264,20 @@ function mergeProviderMap(
 }
 
 const DEFAULT_MODELS: Record<ApiProviderId, string> = {
-  google: "gemini-2.5-pro",
-  anthropic: "claude-sonnet-4-5",
-  openai: "gpt-4.1",
-  grok: "grok-3",
-  openrouter: "anthropic/claude-sonnet-4.5",
+  google: "gemini-4-neon",
+  anthropic: "claude-sonnet-5-6",
+  openai: "gpt-6.1-terra",
+  grok: "grok-4.7",
+  openrouter: "anthropic/claude-sonnet-5.6",
   custom: "llama3.2-vision",
+};
+
+const LEGACY_DEFAULT_MODELS: Partial<Record<ApiProviderId, string[]>> = {
+  google: ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"],
+  anthropic: ["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"],
+  openai: ["gpt-4.1", "gpt-4o"],
+  grok: ["grok-3"],
+  openrouter: ["anthropic/claude-sonnet-4.5"],
 };
 
 const DEFAULT_BASE_URLS: Record<ApiProviderId, string> = {
@@ -383,21 +395,33 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         if (parsedRaw && typeof parsedRaw === "object" && !Array.isArray(parsedRaw)) {
           hasSavedConfig = true;
           const parsed = parsedRaw as Partial<PersistedAgentConfig>;
-          set((s) => ({
-            mode: parsed.mode === "cli" ? "cli" : parsed.mode === "api" ? "api" : s.mode,
-            provider: API_PROVIDERS.some((p) => p.id === parsed.provider) ? (parsed.provider as ApiProviderId) : s.provider,
-            apiKeys: mergeProviderMap(s.apiKeys, parsed.apiKeys),
-            models: mergeProviderMap(s.models, parsed.models),
-            baseUrls: mergeBaseUrlMap(s.baseUrls, parsed.baseUrls),
-            cliKind: CLI_AGENTS.some((c) => c.id === parsed.cliKind) ? (parsed.cliKind as CliAgentId) : s.cliKind,
-            cliBinaryPath: typeof parsed.cliBinaryPath === "string" ? parsed.cliBinaryPath : s.cliBinaryPath,
-            cliModel: typeof parsed.cliModel === "string" ? parsed.cliModel : s.cliModel,
-            cliExtraArgs: typeof parsed.cliExtraArgs === "string" ? parsed.cliExtraArgs : s.cliExtraArgs,
-            author: typeof parsed.author === "string" ? parsed.author : s.author,
-            defaultLayer: typeof parsed.defaultLayer === "string" ? parsed.defaultLayer : s.defaultLayer,
-            allowEdits: typeof parsed.allowEdits === "boolean" ? parsed.allowEdits : s.allowEdits,
-            includePageImage: typeof parsed.includePageImage === "boolean" ? parsed.includePageImage : s.includePageImage,
-          }));
+          set((s) => {
+            const nextKeys = mergeProviderMap(s.apiKeys, parsed.apiKeys);
+            const nextModels = mergeProviderMap(s.models, parsed.models);
+            // Upgrade old unconfigured placeholder defaults from earlier versions
+            // (never overwrite a model on a provider where the user already saved a key).
+            for (const p of API_PROVIDERS) {
+              const legacy = LEGACY_DEFAULT_MODELS[p.id];
+              if (legacy && !(nextKeys[p.id] ?? "").trim() && legacy.includes(nextModels[p.id])) {
+                nextModels[p.id] = DEFAULT_MODELS[p.id];
+              }
+            }
+            return {
+              mode: parsed.mode === "cli" ? "cli" : parsed.mode === "api" ? "api" : s.mode,
+              provider: API_PROVIDERS.some((p) => p.id === parsed.provider) ? (parsed.provider as ApiProviderId) : s.provider,
+              apiKeys: nextKeys,
+              models: nextModels,
+              baseUrls: mergeBaseUrlMap(s.baseUrls, parsed.baseUrls),
+              cliKind: CLI_AGENTS.some((c) => c.id === parsed.cliKind) ? (parsed.cliKind as CliAgentId) : s.cliKind,
+              cliBinaryPath: typeof parsed.cliBinaryPath === "string" ? parsed.cliBinaryPath : s.cliBinaryPath,
+              cliModel: typeof parsed.cliModel === "string" ? parsed.cliModel : s.cliModel,
+              cliExtraArgs: typeof parsed.cliExtraArgs === "string" ? parsed.cliExtraArgs : s.cliExtraArgs,
+              author: typeof parsed.author === "string" ? parsed.author : s.author,
+              defaultLayer: typeof parsed.defaultLayer === "string" ? parsed.defaultLayer : s.defaultLayer,
+              allowEdits: typeof parsed.allowEdits === "boolean" ? parsed.allowEdits : s.allowEdits,
+              includePageImage: typeof parsed.includePageImage === "boolean" ? parsed.includePageImage : s.includePageImage,
+            };
+          });
         }
       }
     } catch {

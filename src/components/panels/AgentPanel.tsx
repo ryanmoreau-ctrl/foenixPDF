@@ -90,6 +90,8 @@ export function AgentPanel() {
   const [httpApi, setHttpApi] = useState<{ running: boolean; url?: string; token?: string }>({ running: false });
   const [reloadingDisk, setReloadingDisk] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
+  const lastAutoFetchKeyRef = useRef<string>("");
+  const fetchReqIdRef = useRef<number>(0);
 
   useEffect(() => {
     void hydrate();
@@ -163,19 +165,44 @@ export function AgentPanel() {
     (!providerMeta.keyRequired || currentApiKey.trim().length > 0);
 
   const liveModels = liveModelsByProvider[provider] ?? [];
+  const hasLiveModels = liveModels.length > 0;
   const presetIds = useMemo(
     () => new Set(providerMeta.suggestedModels.map((m) => m.id)),
     [providerMeta],
   );
-  const extraLiveModels = useMemo(
-    () => liveModels.filter((m) => !presetIds.has(m.id)),
-    [liveModels, presetIds],
-  );
-  const modelInDropdown =
-    presetIds.has(currentModel) || extraLiveModels.some((m) => m.id === currentModel);
+  const modelInDropdown = hasLiveModels
+    ? liveModels.some((m) => m.id === currentModel)
+    : presetIds.has(currentModel);
   const showCustomModelInput = customModelOpen || !modelInDropdown;
   const selectModelValue =
     !customModelOpen && modelInDropdown ? currentModel : CUSTOM_MODEL_SENTINEL;
+
+  const canQueryModels =
+    baseUrlValid &&
+    (provider === "custom" || provider === "openrouter" || currentApiKey.trim().length > 0);
+
+  // Automatically fetch live models from the provider as soon as an API key is pasted
+  // (or immediately for OpenRouter / saved keys) so the dropdown never stays on stale presets.
+  useEffect(() => {
+    if (!isTauri || !hydrated || view !== "connect" || connectTab !== "api") return;
+    if (!baseUrlValid) return;
+    const keyTrim = currentApiKey.trim();
+    const readyToAutoFetch =
+      provider === "openrouter" ||
+      (provider === "custom" && baseUrlValid) ||
+      keyTrim.length >= 12;
+    if (!readyToAutoFetch) return;
+
+    const sig = `${provider}|${baseUrlTrimmed}|${keyTrim}`;
+    if (lastAutoFetchKeyRef.current === sig) return;
+
+    const timer = window.setTimeout(() => {
+      lastAutoFetchKeyRef.current = sig;
+      void handleFetchModels(true);
+    }, 550);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hydrated, view, connectTab, provider, baseUrlTrimmed, baseUrlValid, currentApiKey]);
 
   const openExternalUrl = async (url: string) => {
     try {
@@ -203,33 +230,45 @@ export function AgentPanel() {
       if (!silent) setFetchModelsMsg({ ok: false, msg: "Live model lookup requires the desktop app." });
       return;
     }
-    if (providerMeta.keyRequired && !currentApiKey.trim()) {
+    if (!canQueryModels) {
       if (!silent) {
         setFetchModelsMsg({
           ok: false,
-          msg: `Paste your ${providerMeta.shortLabel} API key in Step 2 first.`,
+          msg: !baseUrlValid
+            ? "Enter a valid http(s):// Endpoint URL in Step 2 first."
+            : `Paste your ${providerMeta.shortLabel} API key in Step 2 first.`,
         });
       }
       return;
     }
+    const reqId = ++fetchReqIdRef.current;
+    const targetProvider = provider;
     setFetchingModels(true);
     if (!silent) setFetchModelsMsg(null);
     try {
       const list = await agentListModels({
-        provider,
+        provider: targetProvider,
         apiKey: currentApiKey,
         baseUrl: currentBaseUrl.trim() || undefined,
         model: currentModel.trim() || providerMeta.defaultModel,
       });
-      setLiveModelsByProvider((prev) => ({ ...prev, [provider]: list }));
+      if (reqId !== fetchReqIdRef.current) return;
+      setLiveModelsByProvider((prev) => ({ ...prev, [targetProvider]: list }));
+      // If the currently stored model isn't in the live provider catalog (e.g. an older default),
+      // automatically switch to the newest live model unless the user opened custom input.
+      const liveCur = (useAgentStore.getState().models[targetProvider] ?? "").trim();
+      if (!customModelOpen && list.length > 0 && !list.some((m) => m.id === liveCur)) {
+        setModel(targetProvider, list[0].id);
+      }
       setFetchModelsMsg({
         ok: true,
-        msg: `Loaded ${list.length} model${list.length === 1 ? "" : "s"} from ${providerMeta.shortLabel} — pick one from the dropdown above.`,
+        msg: `Showing ${list.length} live model${list.length === 1 ? "" : "s"} from ${providerMeta.shortLabel} (newest first).`,
       });
     } catch (e) {
+      if (reqId !== fetchReqIdRef.current) return;
       if (!silent) setFetchModelsMsg({ ok: false, msg: String(e) });
     } finally {
-      setFetchingModels(false);
+      if (reqId === fetchReqIdRef.current) setFetchingModels(false);
     }
   };
 
@@ -569,21 +608,20 @@ export function AgentPanel() {
                 <span className="agent-step-title">Choose a Model</span>
                 <button
                   className="mini-btn agent-step-action"
-                  disabled={
-                    fetchingModels ||
-                    !baseUrlValid ||
-                    (providerMeta.keyRequired && !currentApiKey.trim())
-                  }
+                  disabled={fetchingModels || !canQueryModels}
                   title={
                     !baseUrlValid
                       ? "Enter a valid http(s):// Endpoint URL first"
-                      : providerMeta.keyRequired && !currentApiKey.trim()
-                        ? `Paste your ${providerMeta.shortLabel} API key first to load your account's models`
-                        : `Query ${baseUrlTrimmed} for all models available on your key`
+                      : !canQueryModels
+                        ? `Paste your ${providerMeta.shortLabel} API key first to load live models`
+                        : `Refresh live models from ${baseUrlTrimmed}`
                   }
-                  onClick={() => void handleFetchModels(false)}
+                  onClick={() => {
+                    lastAutoFetchKeyRef.current = "";
+                    void handleFetchModels(false);
+                  }}
                 >
-                  {fetchingModels ? "Loading…" : "Load my models"}
+                  {fetchingModels ? "Loading…" : hasLiveModels ? "Refresh" : "Load live list"}
                 </button>
               </div>
               <div className="agent-field">
@@ -601,16 +639,17 @@ export function AgentPanel() {
                     setTestResult(null);
                   }}
                 >
-                  <optgroup label="Recommended for PDFs & drawings">
-                    {providerMeta.suggestedModels.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                  {extraLiveModels.length > 0 && (
-                    <optgroup label={`Available on your ${providerMeta.shortLabel} account (${extraLiveModels.length})`}>
-                      {extraLiveModels.map((m) => (
+                  {hasLiveModels ? (
+                    <optgroup label={`Live models from ${providerMeta.shortLabel} (${liveModels.length})`}>
+                      {liveModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ) : (
+                    <optgroup label="Fallback presets (paste key to auto-load latest)">
+                      {providerMeta.suggestedModels.map((m) => (
                         <option key={m.id} value={m.id}>
                           {m.label}
                         </option>
@@ -635,6 +674,13 @@ export function AgentPanel() {
                     placeholder={providerMeta.defaultModel}
                     aria-label="Custom model ID"
                   />
+                )}
+                {!hasLiveModels && !fetchModelsMsg && provider !== "custom" && (
+                  <span className="agent-micro-note">
+                    {provider === "openrouter"
+                      ? "Live model list loads automatically from OpenRouter."
+                      : `Paste your ${providerMeta.shortLabel} key above to automatically fetch the latest live models.`}
+                  </span>
                 )}
               </div>
               {fetchModelsMsg && (
