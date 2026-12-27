@@ -690,7 +690,7 @@ mark { background: #fde047; color: #111; }
 .sb-page-total { padding-right: 2px; }
 .sb-zoom-input { width: 52px; text-align: center; padding: 1px 2px; font-size: 12px; }
 .sb-zoom-select { font-size: 11px; padding: 0 2px; height: 20px; max-width: 86px; }
-.sb-snap, .sb-markups, .sb-scale-group { border-left: 1px solid var(--border); padding-left: 8px; }
+.sb-snap, .sb-reuse, .sb-markups, .sb-scale-group { border-left: 1px solid var(--border); padding-left: 8px; }
 .sb-scale { cursor: pointer; }
 .sb-scale-text { display: inline-block; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sb-scale-unset { color: #d97706; font-weight: 600; }
@@ -1494,10 +1494,15 @@ html.tab-drop-target::after {
 .lw-picker.tb-lw-picker { flex: 0 0 auto; width: 66px; height: 24px; }
 .lw-picker.tb-lw-picker .lw-input { padding: 1px 2px 1px 6px; }
 .lw-picker.tb-lw-picker .lw-toggle { width: 18px; }
+.lw-picker.tb-fs-picker { flex: 0 0 auto; width: 60px; height: 24px; }
+.lw-picker.tb-fs-picker .lw-input { padding: 1px 2px 1px 6px; }
+.lw-picker.tb-fs-picker .lw-toggle { width: 18px; }
 .lw-menu {
   position: fixed; z-index: 1600; display: flex; flex-direction: column; gap: 1px;
   background: var(--bg-panel); border: 1px solid var(--border); border-radius: 6px; box-shadow: var(--shadow); padding: 4px;
 }
+.lw-menu.fs-menu { max-height: min(320px, calc(100vh - 16px)); overflow-y: auto; }
+.lw-opt.fs-opt { justify-content: flex-start; padding: 0 8px; }
 .lw-opt {
   display: flex; align-items: center; gap: 10px; height: 25px; padding: 0 6px; text-align: left;
   background: none; border: 1px solid transparent; border-radius: 4px; color: var(--text);

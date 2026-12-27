@@ -484,6 +484,20 @@ function MenuDropdown({ label, onClose }: { label: string; onClose: () => void }
         { label: "AI Agent Panel", action: () => app.setSidebar(true, "agent") },
         { label: "Markups List", shortcut: "Ctrl+M", action: () => app.setMarkupsOpen(true) },
         { label: "Search & VisualSearch", shortcut: "Ctrl+F", action: () => app.setSidebar(true, "search") },
+        { sep: true, label: "" },
+        {
+          label: "Reuse Tools",
+          checked: !!app.preferences.reuseTools,
+          action: () => {
+            const next = !app.preferences.reuseTools;
+            app.setPreferences({ reuseTools: next });
+            app.setStatus(
+              next
+                ? "Reuse Tools on — tools stay armed for repeated placement (Esc to exit)"
+                : "Reuse Tools off — tools return to Select after one use",
+            );
+          },
+        },
       ],
     },
     {

@@ -358,6 +358,13 @@ const NO_EXCLUDE: Set<string> = new Set();
 const PICTURE_TYPES = new Set<string>(["snapshot", "image"]);
 
 /**
+ * Markup tools that stay continuously armed regardless of the Reuse Tools
+ * toggle: freehand drawing/highlighting (users stroke repeatedly) and grouped
+ * Count (each click adds another badge to the same count until Esc).
+ */
+const ALWAYS_CONTINUOUS_TYPES = new Set<MarkupType>(["pen", "highlighter", "measure-count"]);
+
+/**
  * Refit `to` to the aspect ratio of `from`, anchored on the corner opposite the
  * one being dragged. Scaling by whichever axis the pointer moved furthest keeps
  * the picture under the cursor rather than lagging behind one axis of the drag.
@@ -2101,16 +2108,21 @@ function PageViewImpl({
       }
       const m = createMarkup(doc.id, type, pageIndex, points, finalExtra);
       store.addMarkup(doc.id, m);
-      // switch back to select after placement for one-shot tools (measure-count stays armed for grouped counting!)
-      if (["textbox", "note", "stamp", "image", "file-attachment", "legend", "hyperlink"].includes(type)) {
-        useAppStore.getState().setTool("select");
+      const app = useAppStore.getState();
+      const keepTool = !!app.preferences.reuseTools || ALWAYS_CONTINUOUS_TYPES.has(type);
+      if (!keepTool) {
+        app.setTool("select");
       } else if (type !== "measure-count") {
         store.setSelection([]);
       }
       if (type === "textbox" || type === "callout" || type === "note" || type === "cloudplus") {
         setTimeout(() => openTextEditor(m), 30);
       } else if (MULTI_CLICK_TYPES.includes(type)) {
-        setStatus(`${type} created — press Esc for the Select tool, then click it to move it or double-click to edit its nodes`);
+        setStatus(
+          keepTool
+            ? `${type} created — Reuse is on (draw another, or press Esc for Select)`
+            : `${type} created — click to move it or double-click to edit its nodes`,
+        );
       }
       return m;
     },
@@ -2128,11 +2140,21 @@ function PageViewImpl({
       if (markups.length === 0) return;
       const current = store.docs.find((d) => d.id === doc.id)?.markups ?? [];
       store.commit(doc.id, [...current, ...markups]);
-      useAppStore.getState().setTool("select"); // also disarms pendingPreset
-      store.setSelection(markups.map((m) => m.id));
+      const app = useAppStore.getState();
+      const reuse = !!app.preferences.reuseTools;
+      if (!reuse) {
+        app.setTool("select"); // also disarms pendingPreset
+        store.setSelection(markups.map((m) => m.id));
+      } else {
+        store.setSelection([]);
+      }
       const what = markups.length > 1 ? `${markups.length} markups` : `"${preset.name}"`;
       const resized = scale !== 1 ? ` — resized ${scale > 1 ? "up" : "down"} ${scale.toFixed(2)}× from ${sourceScale?.label}` : "";
-      setStatus(`Placed ${what}${resized || " — pick it in the Tool Chest again to place another"}`);
+      setStatus(
+        reuse
+          ? `Placed ${what}${resized} — click to place another, or press Esc to stop`
+          : `Placed ${what}${resized || " — turn on Reuse in the status bar to place repeatedly"}`,
+      );
     },
     [doc.id, pageIndex, setStatus],
   );
@@ -2146,6 +2168,7 @@ function PageViewImpl({
         gestureRef.current = null;
         if (pts.length >= 3) {
           void captureSnapshotPolygon(doc.id, pageIndex, pts);
+          if (!useAppStore.getState().preferences.reuseTools) useAppStore.getState().setTool("select");
         } else if (pts.length >= 2) {
           setStatus("Snapshot polygon needs at least 3 points");
         }
@@ -2168,7 +2191,7 @@ function PageViewImpl({
           } else {
             setStatus("Area Cutout: select an Area, Volume, or Dynamic Fill markup first");
           }
-          ap.setTool("select");
+          if (!ap.preferences.reuseTools) ap.setTool("select");
         }
         return;
       }
@@ -3487,7 +3510,7 @@ function PageViewImpl({
           const cur = useDocStore.getState().docs.find((d) => d.id === doc.id);
           if (!cur) return;
           useDocStore.getState().updateDoc(doc.id, { formFields: [...cur.formFields, field], dirty: true });
-          useAppStore.getState().setTool("select");
+          if (!useAppStore.getState().preferences.reuseTools) useAppStore.getState().setTool("select");
           setStatus(`Created form field “${field.name}” — File → Save embeds it into the PDF`);
         });
         return;
@@ -3632,12 +3655,14 @@ function PageViewImpl({
         if (w < 0.5 || h < 0.5) return;
         const region = { x0: a.x, y0: a.y, x1: b.x, y1: b.y };
         void captureSnapshot(doc.id, pageIndex, region);
+        if (!useAppStore.getState().preferences.reuseTools) useAppStore.getState().setTool("select");
         return;
       }
       if (CONTENT_REGION_TOOLS.includes(t)) {
         if (tiny) return;
         const region = { x0: a.x, y0: a.y, x1: b.x, y1: b.y };
         void runContentTool(t, doc.id, pageIndex, region);
+        if (!useAppStore.getState().preferences.reuseTools) useAppStore.getState().setTool("select");
         return;
       }
       if (t === "viewport") {

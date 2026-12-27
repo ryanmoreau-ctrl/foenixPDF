@@ -73,6 +73,7 @@ export const StatusBar = React.memo(function StatusBar() {
         <span className="sb-spacer sb-stretch" />
         {doc && <DrawingAidToggles />}
         {doc && <SnapToggles />}
+        {doc && <ReuseToggle />}
         {doc && (
           <>
             <ScaleReadout calibrations={doc.calibrations} page={page} pageCal={cal?.label} />
@@ -648,6 +649,39 @@ function SnapToggles() {
       >
         <Icon name="snap-content" size={14} />
         <span className="sb-fold-1">Content</span>
+      </button>
+    </div>
+  );
+}
+
+/** Bluebeam-style Reuse Tools toggle: off = one-shot back to Select (except Pen/Highlighter/Count); on = keep tool armed until Esc. */
+function ReuseToggle() {
+  const reuse = useAppStore((s) => !!s.preferences.reuseTools);
+  const setPrefs = useAppStore((s) => s.setPreferences);
+  const setStatus = useAppStore((s) => s.setStatus);
+
+  return (
+    <div className="sb-group sb-reuse">
+      <button
+        type="button"
+        className={`sb-btn sb-btn-wide ${reuse ? "active" : ""}`}
+        title={
+          reuse
+            ? "Reuse Tools is ON — tools stay active after placing a markup (press Esc to return to Select). Click to turn off."
+            : "Reuse Tools is OFF — tools return to Select after one use (Pen & Highlighter stay continuous). Click to reuse tools."
+        }
+        onClick={() => {
+          const next = !reuse;
+          setPrefs({ reuseTools: next });
+          setStatus(
+            next
+              ? "Reuse Tools on — tools stay armed for repeated placement (Esc to exit)"
+              : "Reuse Tools off — tools return to Select after one use",
+          );
+        }}
+      >
+        <Icon name="reuse" size={14} />
+        <span className="sb-fold-2">Reuse</span>
       </button>
     </div>
   );

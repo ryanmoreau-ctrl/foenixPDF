@@ -1065,6 +1065,12 @@ export interface Preferences {
   anglePrecision: number;
   fractionPrecision: number; // 1/2,1/4,.../64
   autoSaveMinutes: number; // 0 = off
+  /**
+   * Bluebeam-style Reuse Tools toggle:
+   * - false (default): placing/drawing a markup returns to Select mode (Pen, Highlighter, and Count stay continuous).
+   * - true: tools stay armed after placement for repeated use until Esc or another tool is chosen.
+   */
+  reuseTools: boolean;
   /** Master snapping switch (hold Alt to bypass snapping for one gesture). */
   snapEnabled: boolean;
   /** Snap to markup vertices / midpoints / centers. */
@@ -1130,6 +1136,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   anglePrecision: 1,
   fractionPrecision: 8,
   autoSaveMinutes: 0,
+  reuseTools: false,
   snapEnabled: true,
   snapToMarkups: true,
   snapToContent: false,

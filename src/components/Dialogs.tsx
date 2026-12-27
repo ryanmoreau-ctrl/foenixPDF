@@ -901,6 +901,10 @@ function PreferencesDialog({ onClose }: { onClose: () => void }) {
         </fieldset>
         <fieldset>
           <legend>Markups</legend>
+          <label className="prop-row" title="Keep markup, stamp, and measurement tools armed after each placement (Pen and Highlighter always stay continuous)">
+            <span className="prop-label">Reuse tools</span>
+            <input type="checkbox" checked={!!prefs.reuseTools} onChange={(e) => setPrefs({ reuseTools: e.target.checked })} />
+          </label>
           <label className="prop-row"><span className="prop-label">Snapping</span><input type="checkbox" checked={prefs.snapEnabled} onChange={(e) => setPrefs({ snapEnabled: e.target.checked })} /></label>
           <label className="prop-row"><span className="prop-label">…to markups</span><input type="checkbox" disabled={!prefs.snapEnabled} checked={prefs.snapToMarkups} onChange={(e) => setPrefs({ snapToMarkups: e.target.checked })} /></label>
           <label className="prop-row"><span className="prop-label">…to PDF content</span><input type="checkbox" disabled={!prefs.snapEnabled} checked={prefs.snapToContent} onChange={(e) => setPrefs({ snapToContent: e.target.checked })} /></label>

@@ -18,6 +18,7 @@ import { flattenAllInteractive } from "../core/flatten";
 import { navigateDelta } from "./Viewport";
 import { LineStylePicker } from "./LineStylePicker";
 import { LineWidthPicker } from "./LineWidthPicker";
+import { FontSizePicker } from "./FontSizePicker";
 import { ColorPicker, type ColorDragHooks } from "./ColorPicker";
 import { fillAlpha, FILLED_ENDINGS, LINE_ENDINGS, lineEndings, type LineEnding, type Markup } from "../types";
 import { appearanceOf, hasFill } from "../core/appearance";
@@ -201,6 +202,15 @@ export function Icon({ name, size = 16 }: { name: string; size?: number }) {
       return <svg {...s}><rect x="2" y="3" width="12" height="10" /></svg>;
     case "sync":
       return <svg {...s}><path d="M3 7a5 5 0 018-3M13 9a5 5 0 01-8 3" /><path d="M11 2v2.5H8.5M5 14v-2.5h2.5" /></svg>;
+    case "reuse":
+      return (
+        <svg {...s}>
+          <path d="M11 2.5L13.5 5 11 7.5" />
+          <path d="M2.5 8V6.5A1.5 1.5 0 014 5h9.5" />
+          <path d="M5 13.5L2.5 11 5 8.5" />
+          <path d="M13.5 8v1.5A1.5 1.5 0 0112 11H2.5" />
+        </svg>
+      );
     case "snap-content":
       return <svg {...s}><path d="M2 12h7V5h5" /><rect x="7.5" y="10.5" width="3" height="3" fill="currentColor" stroke="none" /></svg>;
     // Content editing: a glyph being rewritten, and a path with its nodes exposed.
@@ -910,19 +920,11 @@ export const Toolbar = React.memo(function Toolbar() {
               value={selectedMarkup?.lineStyle ?? activeToolProps.lineStyle ?? "solid"}
               onPick={(s) => applyProps({ lineStyle: s })}
             />
-            <select
-              title="Font size"
+            <FontSizePicker
+              className="tb-fs-picker"
               value={selectedMarkup?.fontSize ?? activeToolProps.fontSize ?? 12}
-              onChange={(e) => applyProps({ fontSize: Number(e.target.value) })}
-            >
-              {[6, 8, 9, 10, 12, 14, 18, 24, 36, 48, 72].map((z) => (
-                <option key={z} value={z}>{z}</option>
-              ))}
-              {/* a size typed in the Properties panel, so the box shows it rather than 6 */}
-              {![6, 8, 9, 10, 12, 14, 18, 24, 36, 48, 72].includes(selectedMarkup?.fontSize ?? activeToolProps.fontSize ?? 12) && (
-                <option value={selectedMarkup?.fontSize ?? activeToolProps.fontSize ?? 12}>{selectedMarkup?.fontSize ?? activeToolProps.fontSize ?? 12}</option>
-              )}
-            </select>
+              onChange={(z) => applyProps({ fontSize: z })}
+            />
             <span className="tb-slider-label">Line</span>
             <input
               type="range"
