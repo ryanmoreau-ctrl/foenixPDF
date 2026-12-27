@@ -52,6 +52,7 @@
     ],
     "macOS": {
       "signingIdentity": "-",
+      "entitlements": "Entitlements.plist",
       "infoPlist": "Info.plist",
       "files": {
         "Resources/pdf-document.icns": "icons/pdf-document.icns"
