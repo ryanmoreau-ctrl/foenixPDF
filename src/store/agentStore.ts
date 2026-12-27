@@ -52,7 +52,7 @@ export const API_PROVIDERS: ProviderMeta[] = [
     keyRequired: true,
     keyUrl: "https://aistudio.google.com/apikey",
     keyUrlLabel: "Get Google key ↗",
-    setupTip: "Free tier available in Google AI Studio — create a key and paste it below.",
+    setupTip: "Free tier available in Google AI Studio. For Antigravity / Gemini Neon, use Subscription CLI → Antigravity CLI.",
   },
   {
     id: "anthropic",
@@ -268,6 +268,32 @@ const DEFAULT_MODELS: Record<ApiProviderId, string> = {
   custom: "llama3.2-vision",
 };
 
+const DEFAULT_BASE_URLS: Record<ApiProviderId, string> = {
+  google: "https://generativelanguage.googleapis.com/v1beta",
+  anthropic: "https://api.anthropic.com",
+  openai: "https://api.openai.com/v1",
+  grok: "https://api.x.ai/v1",
+  openrouter: "https://openrouter.ai/api/v1",
+  custom: "http://localhost:11434/v1",
+};
+
+function mergeBaseUrlMap(
+  base: Record<ApiProviderId, string>,
+  raw: unknown,
+): Record<ApiProviderId, string> {
+  const next = { ...base };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return next;
+  for (const p of API_PROVIDERS) {
+    const val = (raw as Record<string, unknown>)[p.id];
+    if (typeof val === "string" && val.trim().length > 0) {
+      next[p.id] = val;
+    } else {
+      next[p.id] = DEFAULT_BASE_URLS[p.id];
+    }
+  }
+  return next;
+}
+
 interface AgentState {
   hydrated: boolean;
   mode: AgentConnectionMode;
@@ -302,6 +328,7 @@ interface AgentState {
   setApiKey: (provider: ApiProviderId, key: string) => void;
   setModel: (provider: ApiProviderId, model: string) => void;
   setBaseUrl: (provider: ApiProviderId, url: string) => void;
+  resetBaseUrl: (provider: ApiProviderId) => void;
   setCliKind: (cli: CliAgentId) => void;
   setCliBinaryPath: (path: string) => void;
   setCliModel: (model: string) => void;
@@ -327,7 +354,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   provider: "google",
   apiKeys: { google: "", anthropic: "", openai: "", grok: "", openrouter: "", custom: "" },
   models: { ...DEFAULT_MODELS },
-  baseUrls: { google: "", anthropic: "", openai: "", grok: "", openrouter: "", custom: "http://localhost:11434/v1" },
+  baseUrls: { ...DEFAULT_BASE_URLS },
   cliKind: "claude",
   cliBinaryPath: "",
   cliModel: "",
@@ -361,7 +388,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
             provider: API_PROVIDERS.some((p) => p.id === parsed.provider) ? (parsed.provider as ApiProviderId) : s.provider,
             apiKeys: mergeProviderMap(s.apiKeys, parsed.apiKeys),
             models: mergeProviderMap(s.models, parsed.models),
-            baseUrls: mergeProviderMap(s.baseUrls, parsed.baseUrls),
+            baseUrls: mergeBaseUrlMap(s.baseUrls, parsed.baseUrls),
             cliKind: CLI_AGENTS.some((c) => c.id === parsed.cliKind) ? (parsed.cliKind as CliAgentId) : s.cliKind,
             cliBinaryPath: typeof parsed.cliBinaryPath === "string" ? parsed.cliBinaryPath : s.cliBinaryPath,
             cliModel: typeof parsed.cliModel === "string" ? parsed.cliModel : s.cliModel,
@@ -421,12 +448,19 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         while (persistDirty) {
           persistDirty = false;
           const s = get();
+          // Persist `""` when unchanged from the built-in default so future updates
+          // to a provider's default URL automatically apply unless customized.
+          const persistedBaseUrls: Partial<Record<ApiProviderId, string>> = {};
+          for (const p of API_PROVIDERS) {
+            const cur = (s.baseUrls[p.id] ?? "").trim();
+            persistedBaseUrls[p.id] = cur === DEFAULT_BASE_URLS[p.id] ? "" : (s.baseUrls[p.id] ?? "");
+          }
           const cfg: PersistedAgentConfig = {
             mode: s.mode,
             provider: s.provider,
             apiKeys: s.apiKeys,
             models: s.models,
-            baseUrls: s.baseUrls,
+            baseUrls: persistedBaseUrls,
             cliKind: s.cliKind,
             cliBinaryPath: s.cliBinaryPath,
             cliModel: s.cliModel,
@@ -466,6 +500,10 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   },
   setBaseUrl(provider, url) {
     set((s) => ({ baseUrls: { ...s.baseUrls, [provider]: url } }));
+    void get().persist();
+  },
+  resetBaseUrl(provider) {
+    set((s) => ({ baseUrls: { ...s.baseUrls, [provider]: DEFAULT_BASE_URLS[provider] } }));
     void get().persist();
   },
   setCliKind(cliKind) {
@@ -540,7 +578,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     if (s.mode === "api") {
       const meta = API_PROVIDERS.find((p) => p.id === s.provider);
       const model = (s.models[s.provider] ?? "").trim();
-      if (!model) return false;
+      const baseUrl = (s.baseUrls[s.provider] ?? "").trim();
+      if (!model || !/^https?:\/\//i.test(baseUrl)) return false;
       if (meta?.keyRequired && !(s.apiKeys[s.provider] ?? "").trim()) return false;
       return true;
     }

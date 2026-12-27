@@ -2490,6 +2490,28 @@ html.tab-drop-target::after {
   font-size: 11px;
   color: var(--text-dim);
 }
+.agent-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.agent-field-head label {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.agent-default-tag {
+  font-size: 10px;
+  color: var(--text-dim);
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-panel-alt);
+  border: 1px solid var(--border);
+}
+.agent-url-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  font-size: 10.5px !important;
+}
 .agent-field input,
 .agent-field select {
   width: 100%;

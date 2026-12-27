@@ -678,7 +678,8 @@ async fn call_google_gemini(req: &AgentLlmRequest) -> Result<AgentLlmResponse, S
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("https://generativelanguage.googleapis.com/v1beta")
-        .trim_end_matches('/');
+        .trim_end_matches('/')
+        .trim_end_matches("/models");
     let model = req.config.model.trim().trim_start_matches("models/");
     let url = format!("{base}/models/{model}:generateContent");
 
@@ -1142,7 +1143,9 @@ pub async fn agent_list_models(config: AgentProviderConfig) -> Result<Vec<Provid
 
     let (url, rb) = match prov.as_str() {
         "google" | "gemini" => {
-            let base = custom_base.unwrap_or("https://generativelanguage.googleapis.com/v1beta");
+            let base = custom_base
+                .unwrap_or("https://generativelanguage.googleapis.com/v1beta")
+                .trim_end_matches("/models");
             let url = format!("{base}/models?pageSize=100");
             let rb = client.get(&url).header("x-goog-api-key", config.api_key.trim());
             (url, rb)

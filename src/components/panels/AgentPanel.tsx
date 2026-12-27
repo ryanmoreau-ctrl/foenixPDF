@@ -60,6 +60,7 @@ export function AgentPanel() {
   const setApiKey = useAgentStore((s) => s.setApiKey);
   const setModel = useAgentStore((s) => s.setModel);
   const setBaseUrl = useAgentStore((s) => s.setBaseUrl);
+  const resetBaseUrl = useAgentStore((s) => s.resetBaseUrl);
   const setCliKind = useAgentStore((s) => s.setCliKind);
   const setCliBinaryPath = useAgentStore((s) => s.setCliBinaryPath);
   const setCliModel = useAgentStore((s) => s.setCliModel);
@@ -124,7 +125,10 @@ export function AgentPanel() {
   const providerMeta = API_PROVIDERS.find((p) => p.id === provider) ?? API_PROVIDERS[0];
   const currentApiKey = apiKeys[provider] ?? "";
   const currentModel = models[provider] ?? providerMeta.defaultModel;
-  const currentBaseUrl = baseUrls[provider] ?? "";
+  const currentBaseUrl = baseUrls[provider] ?? providerMeta.defaultBaseUrl;
+  const baseUrlTrimmed = currentBaseUrl.trim();
+  const baseUrlValid = /^https?:\/\//i.test(baseUrlTrimmed);
+  const isCustomBaseUrl = baseUrlTrimmed !== providerMeta.defaultBaseUrl;
   const configured = isConfigured();
 
   const availableClis = useMemo(
@@ -155,8 +159,8 @@ export function AgentPanel() {
 
   const canUseSelectedApi =
     currentModel.trim().length > 0 &&
-    (!providerMeta.keyRequired || currentApiKey.trim().length > 0) &&
-    (provider !== "custom" || currentBaseUrl.trim().length > 0);
+    baseUrlValid &&
+    (!providerMeta.keyRequired || currentApiKey.trim().length > 0);
 
   const liveModels = liveModelsByProvider[provider] ?? [];
   const presetIds = useMemo(
@@ -488,11 +492,11 @@ export function AgentPanel() {
                 })}
               </div>
 
-              {/* Step 2: API Key (or Local Server URL for Custom) */}
+              {/* Step 2: API Key & Endpoint URL */}
               <div className="agent-step-head">
                 <span className="agent-step-num">2</span>
                 <span className="agent-step-title">
-                  {provider === "custom" ? "Local / Custom Server" : "Paste API Key"}
+                  {provider === "custom" ? "Endpoint & Key" : "API Key & Endpoint"}
                 </span>
                 {providerMeta.keyUrl && (
                   <button
@@ -504,17 +508,6 @@ export function AgentPanel() {
                 )}
               </div>
               <div className="agent-hint">{providerMeta.setupTip}</div>
-
-              {provider === "custom" && (
-                <label className="agent-field">
-                  <span>Server Base URL (required)</span>
-                  <input
-                    value={currentBaseUrl}
-                    onChange={(e) => setBaseUrl(provider, e.target.value)}
-                    placeholder={providerMeta.defaultBaseUrl}
-                  />
-                </label>
-              )}
 
               <label className="agent-field">
                 <span>API Key {providerMeta.keyRequired ? "" : "(optional)"}</span>
@@ -536,17 +529,57 @@ export function AgentPanel() {
                 <span className="agent-micro-note">Stored privately on this device only.</span>
               </label>
 
+              <div className="agent-field">
+                <div className="agent-field-head">
+                  <label htmlFor={`agent-endpoint-${provider}`}>Endpoint URL</label>
+                  {isCustomBaseUrl ? (
+                    <button
+                      type="button"
+                      className="agent-link-btn"
+                      title={`Restore default (${providerMeta.defaultBaseUrl})`}
+                      onClick={() => {
+                        resetBaseUrl(provider);
+                        setTestResult(null);
+                        setFetchModelsMsg(null);
+                      }}
+                    >
+                      Reset to default
+                    </button>
+                  ) : (
+                    <span className="agent-default-tag">Default</span>
+                  )}
+                </div>
+                <input
+                  id={`agent-endpoint-${provider}`}
+                  className="agent-url-input"
+                  value={currentBaseUrl}
+                  spellCheck={false}
+                  onChange={(e) => {
+                    setBaseUrl(provider, e.target.value);
+                    setTestResult(null);
+                    setFetchModelsMsg(null);
+                  }}
+                  placeholder={providerMeta.defaultBaseUrl}
+                />
+              </div>
+
               {/* Step 3: Choose a Model */}
               <div className="agent-step-head">
                 <span className="agent-step-num">3</span>
                 <span className="agent-step-title">Choose a Model</span>
                 <button
                   className="mini-btn agent-step-action"
-                  disabled={fetchingModels || (providerMeta.keyRequired && !currentApiKey.trim())}
+                  disabled={
+                    fetchingModels ||
+                    !baseUrlValid ||
+                    (providerMeta.keyRequired && !currentApiKey.trim())
+                  }
                   title={
-                    providerMeta.keyRequired && !currentApiKey.trim()
-                      ? `Paste your ${providerMeta.shortLabel} API key first to load your account's models`
-                      : `Query ${providerMeta.shortLabel} for all models available on your key`
+                    !baseUrlValid
+                      ? "Enter a valid http(s):// Endpoint URL first"
+                      : providerMeta.keyRequired && !currentApiKey.trim()
+                        ? `Paste your ${providerMeta.shortLabel} API key first to load your account's models`
+                        : `Query ${baseUrlTrimmed} for all models available on your key`
                   }
                   onClick={() => void handleFetchModels(false)}
                 >
@@ -634,9 +667,11 @@ export function AgentPanel() {
               </div>
               {!canUseSelectedApi && (
                 <div className="agent-ready-cue">
-                  {provider === "custom"
-                    ? "Enter a Server Base URL and model name above to connect."
-                    : `Paste your ${providerMeta.shortLabel} API key in Step 2 to connect.`}
+                  {!baseUrlValid
+                    ? "Enter a valid http:// or https:// Endpoint URL in Step 2 (or click Reset to default)."
+                    : providerMeta.keyRequired && !currentApiKey.trim()
+                      ? `Paste your ${providerMeta.shortLabel} API key in Step 2 to connect.`
+                      : "Enter a model name in Step 3 to connect."}
                 </div>
               )}
               {testResult && (
@@ -645,18 +680,8 @@ export function AgentPanel() {
 
               {/* Collapsible Advanced Settings */}
               <details className="agent-advanced">
-                <summary>Advanced (Base URL &amp; Markup Defaults)</summary>
+                <summary>Advanced (Markup Author &amp; Layer)</summary>
                 <div className="agent-advanced-body">
-                  {provider !== "custom" && (
-                    <label className="agent-field">
-                      <span>Base URL override (optional)</span>
-                      <input
-                        value={currentBaseUrl}
-                        onChange={(e) => setBaseUrl(provider, e.target.value)}
-                        placeholder={providerMeta.defaultBaseUrl}
-                      />
-                    </label>
-                  )}
                   <div className="agent-two-col">
                     <label className="agent-field">
                       <span>Markup Author</span>
