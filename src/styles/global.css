@@ -10,6 +10,8 @@
   /* Tells the engine which palette to render native widgets with. Without this,
      WebKit paints <select> popups, option lists and spinners light-on-light. */
   color-scheme: light;
+  --agent-accent-fg: #1d4ed8;
+  --agent-ok-fg: #15803d;
   --bg: #f3f4f6;
   --bg-panel: #ffffff;
   --bg-panel-alt: #f8fafc;
@@ -29,6 +31,8 @@
 :root[data-theme="dark"] {
   /* the light end of the brand ramp — #b8471c goes muddy on a dark bar */
   --brand: #ff9f43;
+  --agent-accent-fg: #93c5fd;
+  --agent-ok-fg: #4ade80;
   color-scheme: dark;
   --bg: #1e1f24;
   --bg-panel: #26272e;
@@ -44,6 +48,8 @@
 }
 :root[data-theme="contrast"] {
   --brand: #ffa64d;
+  --agent-accent-fg: #ffffff;
+  --agent-ok-fg: #4ade80;
   color-scheme: dark;
   --bg: #000000;
   --bg-panel: #0a0a0a;
@@ -2280,10 +2286,14 @@ html.tab-drop-target::after {
 }
 .agent-subtab {
   flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   border: none;
   border-bottom: 2px solid transparent;
   background: none;
-  padding: 6px 4px;
+  padding: 7px 4px;
   font-size: 11px;
   font-weight: 600;
   color: var(--text-dim);
@@ -2294,9 +2304,18 @@ html.tab-drop-target::after {
   background: var(--bg-hover);
 }
 .agent-subtab.active {
-  color: var(--accent);
+  color: var(--agent-accent-fg, var(--accent));
   border-bottom-color: var(--accent);
   background: var(--bg-panel);
+}
+.agent-tab-count {
+  font-size: 9.5px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 999px;
+  background: rgba(22, 163, 74, 0.2);
+  color: var(--agent-ok-fg, #22c55e);
+  font-weight: 700;
 }
 .agent-setup-body {
   flex: 1;
@@ -2304,7 +2323,102 @@ html.tab-drop-target::after {
   padding: 8px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
+}
+.agent-guide-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel-alt);
+}
+.agent-guide-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+}
+.agent-guide-text {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-dim);
+}
+.agent-guide-alt {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-dim);
+  padding-top: 2px;
+}
+.agent-switch-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 2px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid rgba(34, 197, 94, 0.45);
+  background: rgba(22, 163, 74, 0.12);
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+.agent-switch-banner:hover {
+  background: rgba(22, 163, 74, 0.2);
+}
+.agent-switch-dot {
+  width: 7px;
+  height: 7px;
+  margin-top: 4px;
+  border-radius: 50%;
+  background: #22c55e;
+  flex: none;
+}
+.agent-step-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+.agent-step-num {
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  background: var(--bg-active);
+  border: 1px solid var(--accent);
+  color: var(--agent-accent-fg, var(--accent));
+  font-size: 10.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.agent-step-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+.agent-step-action {
+  margin-left: auto;
+  flex: none;
+  white-space: nowrap;
+}
+.agent-link-btn {
+  border: none;
+  background: none;
+  padding: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--agent-accent-fg, var(--accent));
+  cursor: pointer;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.agent-link-btn:hover {
+  text-decoration: underline;
 }
 .agent-section-label {
   font-size: 10.5px;
@@ -2316,19 +2430,17 @@ html.tab-drop-target::after {
 .agent-provider-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 4px;
+  gap: 5px;
 }
 .agent-provider-btn {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-  padding: 6px 8px;
+  flex-direction: column;
+  gap: 1px;
+  padding: 5px 7px;
   border: 1px solid var(--border);
-  border-radius: 5px;
+  border-radius: 6px;
   background: var(--bg-panel);
-  font-size: 11.5px;
-  font-weight: 600;
+  color: var(--text);
   cursor: pointer;
   text-align: left;
 }
@@ -2338,59 +2450,130 @@ html.tab-drop-target::after {
 .agent-provider-btn.active {
   background: var(--bg-active);
   border-color: var(--accent);
-  color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.agent-provider-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  width: 100%;
+}
+.agent-provider-name {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+.agent-provider-btn.active .agent-provider-name {
+  color: var(--agent-accent-fg, var(--accent));
+}
+.agent-provider-sub {
+  font-size: 10px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  width: 100%;
 }
 .agent-key-check {
-  color: #16a34a;
+  color: var(--agent-ok-fg, #22c55e);
   font-size: 11px;
+  font-weight: 700;
 }
 .agent-field {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
+  min-width: 0;
 }
 .agent-field > span {
   font-size: 11px;
   color: var(--text-dim);
 }
-.agent-field input {
+.agent-field input,
+.agent-field select {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   font-size: 11.5px;
-  padding: 4px 6px;
+  padding: 5px 7px;
+}
+.agent-micro-note {
+  font-size: 10px;
+  color: var(--text-dim);
 }
 .agent-row {
   display: flex;
-  gap: 4px;
+  gap: 5px;
   align-items: center;
+}
+.agent-connect-actions {
+  margin-top: 2px;
+}
+.agent-ready-cue {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-dim);
+  text-align: center;
+}
+.agent-advanced {
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+  margin-top: 2px;
+}
+.agent-advanced > summary {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-dim);
+  cursor: pointer;
+  user-select: none;
+}
+.agent-advanced > summary:hover {
+  color: var(--text);
+}
+.agent-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.agent-install-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel-alt);
+}
+.agent-install-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text);
+}
+.agent-install-cmd-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.agent-install-cmd {
+  flex: 1;
+  min-width: 0;
+  font-size: 10.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  overflow-x: auto;
+  white-space: nowrap;
+  -webkit-user-select: text;
+  user-select: text;
 }
 .agent-two-col {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
-}
-.agent-preset-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 3px;
-  margin-top: 2px;
-}
-.agent-chip-btn {
-  border: 1px solid var(--border);
-  background: var(--bg-panel-alt);
-  border-radius: 999px;
-  padding: 1px 6px;
-  font-size: 10px;
-  color: var(--text-dim);
-  cursor: pointer;
-}
-.agent-chip-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text);
-}
-.agent-chip-btn.active {
-  border-color: var(--accent);
-  color: var(--accent);
-  background: var(--bg-active);
 }
 .agent-primary-btn {
   background: var(--accent) !important;
@@ -2402,7 +2585,8 @@ html.tab-drop-target::after {
   filter: brightness(1.08);
 }
 .agent-primary-btn:disabled {
-  opacity: 0.5;
+  opacity: 0.48;
+  cursor: not-allowed;
 }
 .agent-divider {
   border-top: 1px solid var(--border);
@@ -2425,11 +2609,11 @@ html.tab-drop-target::after {
 }
 .agent-notice.ok {
   border-color: #16a34a;
-  background: rgba(22, 163, 74, 0.1);
+  background: rgba(22, 163, 74, 0.12);
 }
 .agent-notice.err {
   border-color: #dc2626;
-  background: rgba(220, 38, 38, 0.1);
+  background: rgba(220, 38, 38, 0.12);
 }
 .agent-cli-list {
   display: flex;
@@ -2442,7 +2626,7 @@ html.tab-drop-target::after {
   gap: 2px;
   padding: 6px 8px;
   border: 1px solid var(--border);
-  border-radius: 5px;
+  border-radius: 6px;
   background: var(--bg-panel);
   text-align: left;
   cursor: pointer;
@@ -2452,6 +2636,7 @@ html.tab-drop-target::after {
 }
 .agent-cli-card.active {
   border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
   background: var(--bg-active);
 }
 .agent-cli-card-top {
@@ -2462,13 +2647,13 @@ html.tab-drop-target::after {
 }
 .agent-badge {
   font-size: 10px;
-  padding: 1px 5px;
+  padding: 1px 6px;
   border-radius: 999px;
   font-weight: 600;
 }
 .agent-badge.ok {
-  background: rgba(22, 163, 74, 0.16);
-  color: #16a34a;
+  background: rgba(22, 163, 74, 0.2);
+  color: var(--agent-ok-fg, #22c55e);
 }
 .agent-badge.dim {
   background: var(--bg-panel-alt);
@@ -2618,7 +2803,7 @@ html.tab-drop-target::after {
 .agent-undo-link {
   border: none;
   background: none;
-  color: var(--accent);
+  color: var(--agent-accent-fg, var(--accent));
   font-size: 10.5px;
   font-weight: 600;
   cursor: pointer;

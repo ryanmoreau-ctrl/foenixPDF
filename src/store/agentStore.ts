@@ -14,15 +14,25 @@ export type AgentConnectionMode = "api" | "cli";
 export type ApiProviderId = "google" | "anthropic" | "openai" | "grok" | "openrouter" | "custom";
 export type CliAgentId = "claude" | "gemini" | "codex" | "agy" | "opencode" | "custom";
 
+export interface ModelPreset {
+  id: string;
+  label: string;
+  recommended?: boolean;
+}
+
 export interface ProviderMeta {
   id: ApiProviderId;
   label: string;
   shortLabel: string;
+  subtitle: string;
   defaultModel: string;
-  suggestedModels: string[];
+  suggestedModels: ModelPreset[];
   defaultBaseUrl: string;
   keyPlaceholder: string;
   keyRequired: boolean;
+  keyUrl?: string;
+  keyUrlLabel?: string;
+  setupTip: string;
 }
 
 export const API_PROVIDERS: ProviderMeta[] = [
@@ -30,77 +40,162 @@ export const API_PROVIDERS: ProviderMeta[] = [
     id: "google",
     label: "Google (Gemini)",
     shortLabel: "Google",
+    subtitle: "Gemini · Free tier",
     defaultModel: "gemini-2.5-pro",
-    suggestedModels: ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"],
+    suggestedModels: [
+      { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro (Recommended)", recommended: true },
+      { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash — Fast & low cost" },
+      { id: "gemini-2.0-flash", label: "Gemini 2.0 Flash — Legacy fast" },
+    ],
     defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
     keyPlaceholder: "AIza…",
     keyRequired: true,
+    keyUrl: "https://aistudio.google.com/apikey",
+    keyUrlLabel: "Get Google key ↗",
+    setupTip: "Free tier available in Google AI Studio — create a key and paste it below.",
   },
   {
     id: "anthropic",
     label: "Claude (Anthropic)",
     shortLabel: "Claude",
+    subtitle: "Anthropic API",
     defaultModel: "claude-sonnet-4-5",
-    suggestedModels: ["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"],
+    suggestedModels: [
+      { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5 (Recommended)", recommended: true },
+      { id: "claude-opus-4-1", label: "Claude Opus 4.1 — Deepest reasoning" },
+      { id: "claude-haiku-4-5", label: "Claude Haiku 4.5 — Fastest" },
+    ],
     defaultBaseUrl: "https://api.anthropic.com",
     keyPlaceholder: "sk-ant-…",
     keyRequired: true,
+    keyUrl: "https://console.anthropic.com/settings/keys",
+    keyUrlLabel: "Get Claude key ↗",
+    setupTip: "Uses Anthropic API credits (for Claude Pro/Max, use Subscription CLI).",
   },
   {
     id: "openai",
     label: "OpenAI",
     shortLabel: "OpenAI",
+    subtitle: "ChatGPT API",
     defaultModel: "gpt-4.1",
-    suggestedModels: ["gpt-5", "gpt-4.1", "gpt-4o", "o4-mini"],
+    suggestedModels: [
+      { id: "gpt-4.1", label: "GPT-4.1 (Recommended)", recommended: true },
+      { id: "gpt-5", label: "GPT-5 — Flagship reasoning" },
+      { id: "gpt-4o", label: "GPT-4o — Fast multimodal" },
+      { id: "o4-mini", label: "o4-mini — Fast reasoning" },
+    ],
     defaultBaseUrl: "https://api.openai.com/v1",
     keyPlaceholder: "sk-…",
     keyRequired: true,
+    keyUrl: "https://platform.openai.com/api-keys",
+    keyUrlLabel: "Get OpenAI key ↗",
+    setupTip: "Uses OpenAI API credits (for ChatGPT Plus/Pro, use Subscription CLI → Codex).",
   },
   {
     id: "grok",
     label: "Grok (xAI)",
     shortLabel: "Grok",
+    subtitle: "xAI API",
     defaultModel: "grok-3",
-    suggestedModels: ["grok-4", "grok-3", "grok-2-vision-1212"],
+    suggestedModels: [
+      { id: "grok-3", label: "Grok 3 (Recommended)", recommended: true },
+      { id: "grok-4", label: "Grok 4 — Flagship" },
+      { id: "grok-2-vision-1212", label: "Grok 2 Vision — Image analysis" },
+    ],
     defaultBaseUrl: "https://api.x.ai/v1",
     keyPlaceholder: "xai-…",
     keyRequired: true,
+    keyUrl: "https://console.x.ai/",
+    keyUrlLabel: "Get xAI key ↗",
+    setupTip: "Create an API key in the xAI Console and paste it below.",
   },
   {
     id: "openrouter",
     label: "OpenRouter (Any Model)",
     shortLabel: "OpenRouter",
+    subtitle: "300+ models, 1 key",
     defaultModel: "anthropic/claude-sonnet-4.5",
     suggestedModels: [
-      "anthropic/claude-sonnet-4.5",
-      "google/gemini-2.5-pro",
-      "openai/gpt-4.1",
-      "x-ai/grok-3",
-      "qwen/qwen2.5-vl-72b-instruct",
+      { id: "anthropic/claude-sonnet-4.5", label: "Claude Sonnet 4.5 (Recommended)", recommended: true },
+      { id: "google/gemini-2.5-pro", label: "Gemini 2.5 Pro — Drawings" },
+      { id: "openai/gpt-4.1", label: "GPT-4.1 — Vision & tools" },
+      { id: "x-ai/grok-3", label: "Grok 3" },
+      { id: "qwen/qwen2.5-vl-72b-instruct", label: "Qwen 2.5 VL 72B — Open vision" },
     ],
     defaultBaseUrl: "https://openrouter.ai/api/v1",
     keyPlaceholder: "sk-or-v1-…",
     keyRequired: true,
+    keyUrl: "https://openrouter.ai/keys",
+    keyUrlLabel: "Get OpenRouter key ↗",
+    setupTip: "One key unlocks 300+ models — click Load my models to browse all.",
   },
   {
     id: "custom",
     label: "Custom / Local (OpenAI-Compatible)",
     shortLabel: "Custom",
+    subtitle: "Ollama / LM Studio",
     defaultModel: "llama3.2-vision",
-    suggestedModels: ["llama3.2-vision", "qwen2.5vl", "gemma3:27b"],
+    suggestedModels: [
+      { id: "llama3.2-vision", label: "Llama 3.2 Vision (Ollama)", recommended: true },
+      { id: "qwen2.5vl", label: "Qwen 2.5 VL (Ollama)" },
+      { id: "gemma3:27b", label: "Gemma 3 27B (Ollama)" },
+    ],
     defaultBaseUrl: "http://localhost:11434/v1",
     keyPlaceholder: "(optional for local Ollama / LM Studio)",
     keyRequired: false,
+    setupTip: "Point Base URL at Ollama (http://localhost:11434/v1), LM Studio (http://localhost:1234/v1), or any OpenAI-compatible server — no key required for local servers.",
   },
 ];
 
-export const CLI_AGENTS: { id: CliAgentId; label: string; hint: string }[] = [
-  { id: "claude", label: "Claude Code", hint: "Claude Pro / Max subscription (native MCP)" },
-  { id: "gemini", label: "Gemini CLI", hint: "Google AI / Gemini subscription" },
-  { id: "codex", label: "Codex CLI", hint: "ChatGPT Plus / Pro subscription" },
-  { id: "agy", label: "Antigravity CLI", hint: "Google Antigravity (agy)" },
-  { id: "opencode", label: "OpenCode", hint: "OpenCode multi-provider CLI" },
-  { id: "custom", label: "Custom CLI", hint: "Any local CLI command ({prompt}, {pdf})" },
+export interface CliAgentMeta {
+  id: CliAgentId;
+  label: string;
+  hint: string;
+  installCmd?: string;
+  installNote: string;
+}
+
+export const CLI_AGENTS: CliAgentMeta[] = [
+  {
+    id: "claude",
+    label: "Claude Code",
+    hint: "Uses your Claude Pro / Max subscription (native MCP)",
+    installCmd: "npm install -g @anthropic-ai/claude-code && claude",
+    installNote: "Install Claude Code in Terminal, run `claude` once to sign in, then click Rescan.",
+  },
+  {
+    id: "agy",
+    label: "Antigravity CLI",
+    hint: "Uses your Google Antigravity (agy) sign-in",
+    installNote: "Ensure `agy` is installed and signed in on your PATH, then click Rescan.",
+  },
+  {
+    id: "gemini",
+    label: "Gemini CLI",
+    hint: "Uses your Google AI / Gemini subscription",
+    installCmd: "npm install -g @google/gemini-cli && gemini",
+    installNote: "Install Gemini CLI in Terminal, run `gemini` once to sign in, then click Rescan.",
+  },
+  {
+    id: "codex",
+    label: "Codex CLI",
+    hint: "Uses your ChatGPT Plus / Pro subscription",
+    installCmd: "npm install -g @openai/codex && codex",
+    installNote: "Install Codex CLI in Terminal, run `codex` once to sign in, then click Rescan.",
+  },
+  {
+    id: "opencode",
+    label: "OpenCode",
+    hint: "Uses your OpenCode multi-provider CLI setup",
+    installCmd: "curl -fsSL https://opencode.ai/install | bash",
+    installNote: "Install OpenCode and configure a provider, then click Rescan.",
+  },
+  {
+    id: "custom",
+    label: "Custom CLI",
+    hint: "Any local agent command ({prompt}, {pdf})",
+    installNote: "Set the binary path and flags in Advanced below.",
+  },
 ];
 
 export interface AgentToolEvent {
@@ -253,11 +348,13 @@ export const useAgentStore = create<AgentState>((set, get) => ({
 
   async hydrate() {
     if (get().hydrated) return;
+    let hasSavedConfig = false;
     try {
       const raw = await readAppFile(AGENT_CONFIG_FILE);
       if (raw) {
         const parsedRaw: unknown = JSON.parse(raw);
         if (parsedRaw && typeof parsedRaw === "object" && !Array.isArray(parsedRaw)) {
+          hasSavedConfig = true;
           const parsed = parsedRaw as Partial<PersistedAgentConfig>;
           set((s) => ({
             mode: parsed.mode === "cli" ? "cli" : parsed.mode === "api" ? "api" : s.mode,
@@ -281,6 +378,21 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     }
     if (isTauri) {
       await get().refreshClis();
+      // On first launch (no saved config), pre-select the first detected local CLI
+      // so switching to Subscription CLI highlights an installed tool immediately.
+      if (!hasSavedConfig) {
+        const clis = get().detectedClis;
+        const current = get().cliKind;
+        const currentAvail = clis.some((c) => c.id === current && c.available);
+        if (!currentAvail) {
+          const firstAvail = CLI_AGENTS.find((meta) =>
+            clis.some((c) => c.id === meta.id && c.available),
+          );
+          if (firstAvail) {
+            set({ cliKind: firstAvail.id });
+          }
+        }
+      }
       void agentGetGuideInfo()
         .then((guideInfo) => set({ guideInfo }))
         .catch(() => {});

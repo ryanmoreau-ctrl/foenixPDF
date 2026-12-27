@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { open as shellOpen } from "@tauri-apps/plugin-shell";
 import { useDocStore } from "../../store/docStore";
 import { useAppStore } from "../../store/appStore";
 import {
@@ -12,16 +13,20 @@ import {
 import { jumpToAgentMarkup, sendAgentPrompt, stopAgentRun, syncMarkupsFromDisk } from "../../core/agentEngine";
 import {
   agentInstallSkills,
+  agentListModels,
   agentTestProvider,
   clipboardWriteText,
   isTauri,
   localApiStatus,
   startLocalApi,
   stopLocalApi,
+  type ProviderModelOption,
 } from "../../core/commands";
 
 type PanelView = "chat" | "connect";
 type ConnectTab = "api" | "cli" | "terminal";
+
+const CUSTOM_MODEL_SENTINEL = "__custom_model__";
 
 export function AgentPanel() {
   const doc = useDocStore((s) => s.docs.find((d) => d.id === s.activeId));
@@ -74,6 +79,12 @@ export function AgentPanel() {
   const [input, setInput] = useState("");
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [liveModelsByProvider, setLiveModelsByProvider] = useState<
+    Partial<Record<ApiProviderId, ProviderModelOption[]>>
+  >({});
+  const [fetchModelsMsg, setFetchModelsMsg] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [customModelOpen, setCustomModelOpen] = useState(false);
   const [skillMsg, setSkillMsg] = useState<string | null>(null);
   const [httpApi, setHttpApi] = useState<{ running: boolean; url?: string; token?: string }>({ running: false });
   const [reloadingDisk, setReloadingDisk] = useState(false);
@@ -116,6 +127,61 @@ export function AgentPanel() {
   const currentBaseUrl = baseUrls[provider] ?? "";
   const configured = isConfigured();
 
+  const availableClis = useMemo(
+    () =>
+      CLI_AGENTS.filter((meta) =>
+        detectedClis.some((d) => d.id === meta.id && d.available),
+      ),
+    [detectedClis],
+  );
+
+  // Sort Subscription CLI cards so installed/ready tools appear right at the top.
+  const sortedCliAgents = useMemo(() => {
+    return [...CLI_AGENTS].sort((a, b) => {
+      if (a.id === "custom") return 1;
+      if (b.id === "custom") return -1;
+      const aOk = detectedClis.some((d) => d.id === a.id && d.available) ? 0 : 1;
+      const bOk = detectedClis.some((d) => d.id === b.id && d.available) ? 0 : 1;
+      return aOk - bOk;
+    });
+  }, [detectedClis]);
+
+  const selectedCliMeta = CLI_AGENTS.find((c) => c.id === cliKind) ?? CLI_AGENTS[0];
+  const selectedCliDet = detectedClis.find((d) => d.id === cliKind);
+  const canUseSelectedCli =
+    cliKind === "custom"
+      ? cliBinaryPath.trim().length > 0
+      : Boolean(selectedCliDet?.available || cliBinaryPath.trim().length > 0);
+
+  const canUseSelectedApi =
+    currentModel.trim().length > 0 &&
+    (!providerMeta.keyRequired || currentApiKey.trim().length > 0) &&
+    (provider !== "custom" || currentBaseUrl.trim().length > 0);
+
+  const liveModels = liveModelsByProvider[provider] ?? [];
+  const presetIds = useMemo(
+    () => new Set(providerMeta.suggestedModels.map((m) => m.id)),
+    [providerMeta],
+  );
+  const extraLiveModels = useMemo(
+    () => liveModels.filter((m) => !presetIds.has(m.id)),
+    [liveModels, presetIds],
+  );
+  const modelInDropdown =
+    presetIds.has(currentModel) || extraLiveModels.some((m) => m.id === currentModel);
+  const showCustomModelInput = customModelOpen || !modelInDropdown;
+  const selectModelValue =
+    !customModelOpen && modelInDropdown ? currentModel : CUSTOM_MODEL_SENTINEL;
+
+  const openExternalUrl = async (url: string) => {
+    try {
+      if (isTauri) await shellOpen(url);
+      else window.open(url, "_blank", "noopener,noreferrer");
+    } catch {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  };
+
   const handleSend = (overrideText?: string) => {
     const text = (overrideText ?? input).trim();
     if (!text || !doc || isRunning) return;
@@ -128,9 +194,44 @@ export function AgentPanel() {
     void sendAgentPrompt(doc.id, text);
   };
 
+  const handleFetchModels = async (silent = false) => {
+    if (!isTauri) {
+      if (!silent) setFetchModelsMsg({ ok: false, msg: "Live model lookup requires the desktop app." });
+      return;
+    }
+    if (providerMeta.keyRequired && !currentApiKey.trim()) {
+      if (!silent) {
+        setFetchModelsMsg({
+          ok: false,
+          msg: `Paste your ${providerMeta.shortLabel} API key in Step 2 first.`,
+        });
+      }
+      return;
+    }
+    setFetchingModels(true);
+    if (!silent) setFetchModelsMsg(null);
+    try {
+      const list = await agentListModels({
+        provider,
+        apiKey: currentApiKey,
+        baseUrl: currentBaseUrl.trim() || undefined,
+        model: currentModel.trim() || providerMeta.defaultModel,
+      });
+      setLiveModelsByProvider((prev) => ({ ...prev, [provider]: list }));
+      setFetchModelsMsg({
+        ok: true,
+        msg: `Loaded ${list.length} model${list.length === 1 ? "" : "s"} from ${providerMeta.shortLabel} — pick one from the dropdown above.`,
+      });
+    } catch (e) {
+      if (!silent) setFetchModelsMsg({ ok: false, msg: String(e) });
+    } finally {
+      setFetchingModels(false);
+    }
+  };
+
   const handleTestProvider = async () => {
     if (!isTauri) {
-      setTestResult({ ok: false, msg: "Provider test requires desktop app." });
+      setTestResult({ ok: false, msg: "Provider test requires the desktop app." });
       return;
     }
     setTesting(true);
@@ -143,6 +244,10 @@ export function AgentPanel() {
         model: currentModel.trim() || providerMeta.defaultModel,
       });
       setTestResult({ ok: true, msg: `Connected to ${res.model} (${res.reply || "OK"})` });
+      // Quietly populate live models on a successful test if not already loaded
+      if (!liveModelsByProvider[provider]?.length) {
+        void handleFetchModels(true);
+      }
     } catch (e) {
       setTestResult({ ok: false, msg: String(e) });
     } finally {
@@ -164,7 +269,9 @@ export function AgentPanel() {
     if (!isTauri) return;
     try {
       const res = await agentInstallSkills("all");
-      setSkillMsg(`Installed skill to ${res.installed.length} agent directories (Claude, Antigravity, Gemini, Codex, OpenCode).`);
+      setSkillMsg(
+        `Installed skill to ${res.installed.length} agent directories (Claude, Antigravity, Gemini, Codex, OpenCode).`,
+      );
       setStatus("Installed foenixPDF agent skills for terminal agents");
     } catch (e) {
       setSkillMsg(`Install failed: ${e}`);
@@ -219,7 +326,7 @@ export function AgentPanel() {
           className={`agent-conn-pill ${configured ? "ready" : "unready"}`}
           title="Configure AI provider or local subscription CLI"
           onClick={() => {
-            if (view === "connect") {
+            if (view === "connect" && configured) {
               setView("chat");
             } else {
               setConnectTab(mode === "cli" ? "cli" : "api");
@@ -228,23 +335,33 @@ export function AgentPanel() {
           }}
         >
           <span className="agent-dot" />
-          <span className="agent-conn-label">{configured ? activeConnectionLabel() : "Connect Agent…"}</span>
+          <span className="agent-conn-label">
+            {configured ? activeConnectionLabel() : "Not connected yet"}
+          </span>
         </button>
         <div className="agent-header-actions">
-          <button
-            className={`mini-btn ${view === "connect" ? "active" : ""}`}
-            title="Agent connection, providers, CLI & MCP setup"
-            onClick={() => {
-              if (view === "connect") {
-                setView("chat");
-              } else {
+          {view === "connect" ? (
+            configured && (
+              <button
+                className="mini-btn"
+                title="Return to chat"
+                onClick={() => setView("chat")}
+              >
+                ← Chat
+              </button>
+            )
+          ) : (
+            <button
+              className="mini-btn"
+              title="Change AI provider, model, subscription CLI, or MCP setup"
+              onClick={() => {
                 setConnectTab(mode === "cli" ? "cli" : "api");
                 setView("connect");
-              }
-            }}
-          >
-            {view === "connect" ? "Chat" : "Connect"}
-          </button>
+              }}
+            >
+              Settings
+            </button>
+          )}
           {view === "chat" && doc && messages.length > 0 && (
             <button
               className="mini-btn"
@@ -262,25 +379,35 @@ export function AgentPanel() {
         <div className="agent-setup">
           <div className="agent-subtabs" role="tablist">
             <button
+              role="tab"
+              aria-selected={connectTab === "api"}
               className={`agent-subtab ${connectTab === "api" ? "active" : ""}`}
-              onClick={() => {
-                setConnectTab("api");
-                setMode("api");
-              }}
+              onClick={() => setConnectTab("api")}
             >
               API Keys
             </button>
             <button
+              role="tab"
+              aria-selected={connectTab === "cli"}
               className={`agent-subtab ${connectTab === "cli" ? "active" : ""}`}
               onClick={() => {
                 setConnectTab("cli");
-                setMode("cli");
                 void refreshClis();
               }}
             >
-              Subscription CLI
+              <span>Subscription CLI</span>
+              {availableClis.length > 0 && (
+                <span
+                  className="agent-tab-count"
+                  title={`${availableClis.length} installed CLI tool(s) detected`}
+                >
+                  {availableClis.length}
+                </span>
+              )}
             </button>
             <button
+              role="tab"
+              aria-selected={connectTab === "terminal"}
               className={`agent-subtab ${connectTab === "terminal" ? "active" : ""}`}
               onClick={() => setConnectTab("terminal")}
             >
@@ -290,7 +417,49 @@ export function AgentPanel() {
 
           {connectTab === "api" && (
             <div className="agent-setup-body">
-              <div className="agent-section-label">Provider</div>
+              <div className="agent-guide-card">
+                <div className="agent-guide-title">Connect directly with an API key</div>
+                <div className="agent-guide-text">
+                  Fastest way to chat with your PDF, zoom into drawings, and place markups. Follow the 3 steps below.
+                </div>
+                {availableClis.length > 0 ? (
+                  <button
+                    className="agent-switch-banner"
+                    onClick={() => {
+                      setConnectTab("cli");
+                      void refreshClis();
+                    }}
+                  >
+                    <span className="agent-switch-dot" />
+                    <span>
+                      <strong>
+                        {availableClis[0].label}
+                        {availableClis.length > 1 ? ` (+${availableClis.length - 1} more)` : ""}
+                      </strong>{" "}
+                      detected on this computer — use your existing subscription (no API key) →
+                    </span>
+                  </button>
+                ) : (
+                  <div className="agent-guide-alt">
+                    Already pay for Claude Pro, ChatGPT Plus, or Gemini?{" "}
+                    <button
+                      className="agent-link-btn"
+                      onClick={() => {
+                        setConnectTab("cli");
+                        void refreshClis();
+                      }}
+                    >
+                      Use Subscription CLI instead →
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Step 1: Choose Provider */}
+              <div className="agent-step-head">
+                <span className="agent-step-num">1</span>
+                <span className="agent-step-title">Choose a Provider</span>
+              </div>
               <div className="agent-provider-grid">
                 {API_PROVIDERS.map((p) => {
                   const hasKey = Boolean((apiKeys[p.id] ?? "").trim());
@@ -299,39 +468,53 @@ export function AgentPanel() {
                       key={p.id}
                       className={`agent-provider-btn ${provider === p.id ? "active" : ""}`}
                       onClick={() => {
-                        setMode("api");
                         setProvider(p.id as ApiProviderId);
                         setTestResult(null);
+                        setFetchModelsMsg(null);
+                        setCustomModelOpen(false);
                       }}
                     >
-                      <span>{p.shortLabel}</span>
-                      {hasKey && <span className="agent-key-check" title="Key saved">✓</span>}
+                      <div className="agent-provider-top">
+                        <span className="agent-provider-name">{p.shortLabel}</span>
+                        {hasKey && (
+                          <span className="agent-key-check" title="API key saved">
+                            ✓
+                          </span>
+                        )}
+                      </div>
+                      <span className="agent-provider-sub">{p.subtitle}</span>
                     </button>
                   );
                 })}
               </div>
 
-              <label className="agent-field">
-                <span>Model</span>
-                <div className="agent-row">
+              {/* Step 2: API Key (or Local Server URL for Custom) */}
+              <div className="agent-step-head">
+                <span className="agent-step-num">2</span>
+                <span className="agent-step-title">
+                  {provider === "custom" ? "Local / Custom Server" : "Paste API Key"}
+                </span>
+                {providerMeta.keyUrl && (
+                  <button
+                    className="agent-link-btn agent-step-action"
+                    onClick={() => void openExternalUrl(providerMeta.keyUrl!)}
+                  >
+                    {providerMeta.keyUrlLabel ?? "Get key ↗"}
+                  </button>
+                )}
+              </div>
+              <div className="agent-hint">{providerMeta.setupTip}</div>
+
+              {provider === "custom" && (
+                <label className="agent-field">
+                  <span>Server Base URL (required)</span>
                   <input
-                    value={currentModel}
-                    onChange={(e) => setModel(provider, e.target.value)}
-                    placeholder={providerMeta.defaultModel}
+                    value={currentBaseUrl}
+                    onChange={(e) => setBaseUrl(provider, e.target.value)}
+                    placeholder={providerMeta.defaultBaseUrl}
                   />
-                </div>
-                <div className="agent-preset-chips">
-                  {providerMeta.suggestedModels.map((m) => (
-                    <button
-                      key={m}
-                      className={`agent-chip-btn ${currentModel === m ? "active" : ""}`}
-                      onClick={() => setModel(provider, m)}
-                    >
-                      {m}
-                    </button>
-                  ))}
-                </div>
-              </label>
+                </label>
+              )}
 
               <label className="agent-field">
                 <span>API Key {providerMeta.keyRequired ? "" : "(optional)"}</span>
@@ -339,7 +522,10 @@ export function AgentPanel() {
                   <input
                     type={showKey ? "text" : "password"}
                     value={currentApiKey}
-                    onChange={(e) => setApiKey(provider, e.target.value)}
+                    onChange={(e) => {
+                      setApiKey(provider, e.target.value);
+                      setTestResult(null);
+                    }}
                     placeholder={providerMeta.keyPlaceholder}
                     autoComplete="off"
                   />
@@ -347,78 +533,180 @@ export function AgentPanel() {
                     {showKey ? "Hide" : "Show"}
                   </button>
                 </div>
+                <span className="agent-micro-note">Stored privately on this device only.</span>
               </label>
 
-              <label className="agent-field">
-                <span>Base URL {provider === "custom" ? "(required)" : "(optional override)"}</span>
-                <input
-                  value={currentBaseUrl}
-                  onChange={(e) => setBaseUrl(provider, e.target.value)}
-                  placeholder={providerMeta.defaultBaseUrl}
-                />
-              </label>
+              {/* Step 3: Choose a Model */}
+              <div className="agent-step-head">
+                <span className="agent-step-num">3</span>
+                <span className="agent-step-title">Choose a Model</span>
+                <button
+                  className="mini-btn agent-step-action"
+                  disabled={fetchingModels || (providerMeta.keyRequired && !currentApiKey.trim())}
+                  title={
+                    providerMeta.keyRequired && !currentApiKey.trim()
+                      ? `Paste your ${providerMeta.shortLabel} API key first to load your account's models`
+                      : `Query ${providerMeta.shortLabel} for all models available on your key`
+                  }
+                  onClick={() => void handleFetchModels(false)}
+                >
+                  {fetchingModels ? "Loading…" : "Load my models"}
+                </button>
+              </div>
+              <div className="agent-field">
+                <select
+                  aria-label="Choose AI model"
+                  value={selectModelValue}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val === CUSTOM_MODEL_SENTINEL) {
+                      setCustomModelOpen(true);
+                    } else {
+                      setCustomModelOpen(false);
+                      setModel(provider, val);
+                    }
+                    setTestResult(null);
+                  }}
+                >
+                  <optgroup label="Recommended for PDFs & drawings">
+                    {providerMeta.suggestedModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                  {extraLiveModels.length > 0 && (
+                    <optgroup label={`Available on your ${providerMeta.shortLabel} account (${extraLiveModels.length})`}>
+                      {extraLiveModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  <optgroup label="Other">
+                    <option value={CUSTOM_MODEL_SENTINEL}>
+                      {!modelInDropdown && currentModel
+                        ? `Custom: ${currentModel}`
+                        : "Enter custom model ID…"}
+                    </option>
+                  </optgroup>
+                </select>
+                {showCustomModelInput && (
+                  <input
+                    value={currentModel}
+                    onChange={(e) => {
+                      setModel(provider, e.target.value);
+                      setTestResult(null);
+                    }}
+                    placeholder={providerMeta.defaultModel}
+                    aria-label="Custom model ID"
+                  />
+                )}
+              </div>
+              {fetchModelsMsg && (
+                <div className={`agent-notice ${fetchModelsMsg.ok ? "ok" : "err"}`}>
+                  {fetchModelsMsg.msg}
+                </div>
+              )}
 
-              <div className="agent-row">
-                <button className="mini-btn" disabled={testing} onClick={() => void handleTestProvider()}>
+              {/* Step 4: Test & Connect */}
+              <div className="agent-row agent-connect-actions">
+                <button
+                  className="mini-btn"
+                  disabled={testing || !canUseSelectedApi}
+                  title={!canUseSelectedApi ? "Enter an API key and model first" : "Verify your key and model"}
+                  onClick={() => void handleTestProvider()}
+                >
                   {testing ? "Testing…" : "Test Connection"}
                 </button>
                 <button
                   className="mini-btn agent-primary-btn"
                   style={{ flex: 1 }}
+                  disabled={!canUseSelectedApi}
                   onClick={() => {
                     setMode("api");
                     setView("chat");
                   }}
                 >
-                  Use {providerMeta.shortLabel} →
+                  Connect &amp; Chat →
                 </button>
               </div>
+              {!canUseSelectedApi && (
+                <div className="agent-ready-cue">
+                  {provider === "custom"
+                    ? "Enter a Server Base URL and model name above to connect."
+                    : `Paste your ${providerMeta.shortLabel} API key in Step 2 to connect.`}
+                </div>
+              )}
               {testResult && (
                 <div className={`agent-notice ${testResult.ok ? "ok" : "err"}`}>{testResult.msg}</div>
               )}
 
-              <div className="agent-divider" />
-              <div className="agent-section-label">Markup Defaults</div>
-              <div className="agent-two-col">
-                <label className="agent-field">
-                  <span>Author</span>
-                  <input value={author} onChange={(e) => setAuthor(e.target.value)} placeholder="AI Agent" />
-                </label>
-                <label className="agent-field">
-                  <span>Layer</span>
-                  <input value={defaultLayer} onChange={(e) => setDefaultLayer(e.target.value)} placeholder="AI Review" />
-                </label>
-              </div>
+              {/* Collapsible Advanced Settings */}
+              <details className="agent-advanced">
+                <summary>Advanced (Base URL &amp; Markup Defaults)</summary>
+                <div className="agent-advanced-body">
+                  {provider !== "custom" && (
+                    <label className="agent-field">
+                      <span>Base URL override (optional)</span>
+                      <input
+                        value={currentBaseUrl}
+                        onChange={(e) => setBaseUrl(provider, e.target.value)}
+                        placeholder={providerMeta.defaultBaseUrl}
+                      />
+                    </label>
+                  )}
+                  <div className="agent-two-col">
+                    <label className="agent-field">
+                      <span>Markup Author</span>
+                      <input value={author} onChange={(e) => setAuthor(e.target.value)} placeholder="AI Agent" />
+                    </label>
+                    <label className="agent-field">
+                      <span>Markup Layer</span>
+                      <input
+                        value={defaultLayer}
+                        onChange={(e) => setDefaultLayer(e.target.value)}
+                        placeholder="AI Review"
+                      />
+                    </label>
+                  </div>
+                </div>
+              </details>
             </div>
           )}
 
           {connectTab === "cli" && (
             <div className="agent-setup-body">
-              <div className="agent-hint">
-                Reuse your existing signed-in CLI subscription (Claude Pro/Max, ChatGPT Plus/Pro, Google AI, Antigravity, or OpenCode) — no API credits needed. Edits apply live to your open PDF with Ctrl+Z undo.
+              <div className="agent-guide-card">
+                <div className="agent-guide-title">Use your existing AI subscription</div>
+                <div className="agent-guide-text">
+                  Reuse a signed-in CLI tool on your computer (Claude Pro/Max, ChatGPT Plus/Pro, Google AI, or Antigravity) — <strong>no API key or extra credits needed</strong>. Edits apply live with Ctrl+Z undo.
+                </div>
               </div>
-              <div className="agent-row" style={{ justifyContent: "space-between", alignItems: "center" }}>
-                <span className="agent-section-label">Installed Local CLIs</span>
-                <button className="mini-btn" onClick={() => void refreshClis()}>Rescan</button>
+
+              <div className="agent-step-head">
+                <span className="agent-step-num">1</span>
+                <span className="agent-step-title">Pick an Installed CLI</span>
+                <button className="mini-btn agent-step-action" onClick={() => void refreshClis()}>
+                  Rescan
+                </button>
               </div>
               <div className="agent-cli-list">
-                {CLI_AGENTS.map((c) => {
+                {sortedCliAgents.map((c) => {
                   const det = detectedClis.find((d) => d.id === c.id);
                   const active = cliKind === c.id;
                   return (
                     <button
                       key={c.id}
                       className={`agent-cli-card ${active ? "active" : ""}`}
-                      onClick={() => {
-                        setMode("cli");
-                        setCliKind(c.id as CliAgentId);
-                      }}
+                      onClick={() => setCliKind(c.id as CliAgentId)}
                     >
                       <div className="agent-cli-card-top">
                         <strong>{c.label}</strong>
                         {c.id !== "custom" && (
                           <span className={`agent-badge ${det?.available ? "ok" : "dim"}`}>
-                            {det?.available ? "Detected ✓" : "Not found"}
+                            {det?.available ? "Ready ✓" : "Not installed"}
                           </span>
                         )}
                       </div>
@@ -429,67 +717,120 @@ export function AgentPanel() {
                 })}
               </div>
 
-              <label className="agent-field">
-                <span>Model override (optional)</span>
-                <input
-                  value={cliModel}
-                  onChange={(e) => setCliModel(e.target.value)}
-                  placeholder="Leave blank to use CLI default"
-                />
-              </label>
-              <label className="agent-field">
-                <span>Binary path override {cliKind === "custom" ? "(required)" : "(optional)"}</span>
-                <input
-                  value={cliBinaryPath}
-                  onChange={(e) => setCliBinaryPath(e.target.value)}
-                  placeholder={cliKind === "custom" ? "/path/to/my-agent-cli" : "Auto-detected"}
-                />
-              </label>
-              <label className="agent-field">
-                <span>Extra CLI flags (optional{cliKind === "custom" ? " — supports {prompt}, {prompt_file}, {guide}, {pdf}" : ""})</span>
-                <input
-                  value={cliExtraArgs}
-                  onChange={(e) => setCliExtraArgs(e.target.value)}
-                  placeholder={cliKind === "custom" ? "--file {pdf} --prompt-file {prompt_file}" : ""}
-                />
-              </label>
+              {cliKind !== "custom" && !canUseSelectedCli && (
+                <div className="agent-install-box">
+                  <div className="agent-install-title">How to set up {selectedCliMeta.label}</div>
+                  <div className="agent-hint">{selectedCliMeta.installNote}</div>
+                  {selectedCliMeta.installCmd && (
+                    <div className="agent-install-cmd-row">
+                      <code className="agent-install-cmd">{selectedCliMeta.installCmd}</code>
+                      <button
+                        className="mini-btn"
+                        onClick={() => void copyText(selectedCliMeta.installCmd!, "install command")}
+                      >
+                        Copy
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
 
-              <div className="agent-two-col">
-                <label className="agent-field">
-                  <span>Author</span>
-                  <input value={author} onChange={(e) => setAuthor(e.target.value)} placeholder="AI Agent" />
-                </label>
-                <label className="agent-field">
-                  <span>Layer</span>
-                  <input value={defaultLayer} onChange={(e) => setDefaultLayer(e.target.value)} placeholder="AI Review" />
-                </label>
+              <div className="agent-step-head">
+                <span className="agent-step-num">2</span>
+                <span className="agent-step-title">Start Chatting</span>
               </div>
-
               <button
                 className="mini-btn agent-primary-btn"
+                disabled={!canUseSelectedCli}
                 onClick={() => {
                   setMode("cli");
                   setView("chat");
                 }}
               >
-                Use {CLI_AGENTS.find((c) => c.id === cliKind)?.label ?? cliKind} →
+                Use {selectedCliMeta.label} →
               </button>
+              {!canUseSelectedCli && (
+                <div className="agent-ready-cue">
+                  {cliKind === "custom"
+                    ? "Enter the CLI binary path in Advanced below to connect."
+                    : `Install ${selectedCliMeta.label} above (or pick a Ready ✓ tool), then click Rescan.`}
+                </div>
+              )}
+
+              <details className="agent-advanced" open={cliKind === "custom"}>
+                <summary>Advanced (Model, Binary Path, Flags &amp; Markup Defaults)</summary>
+                <div className="agent-advanced-body">
+                  <label className="agent-field">
+                    <span>Model override (optional)</span>
+                    <input
+                      value={cliModel}
+                      onChange={(e) => setCliModel(e.target.value)}
+                      placeholder="Leave blank to use CLI default"
+                    />
+                  </label>
+                  <label className="agent-field">
+                    <span>Binary path {cliKind === "custom" ? "(required)" : "(optional override)"}</span>
+                    <input
+                      value={cliBinaryPath}
+                      onChange={(e) => setCliBinaryPath(e.target.value)}
+                      placeholder={cliKind === "custom" ? "/path/to/my-agent-cli" : "Auto-detected"}
+                    />
+                  </label>
+                  <label className="agent-field">
+                    <span>
+                      Extra CLI flags (optional
+                      {cliKind === "custom" ? " — supports {prompt}, {prompt_file}, {guide}, {pdf}" : ""})
+                    </span>
+                    <input
+                      value={cliExtraArgs}
+                      onChange={(e) => setCliExtraArgs(e.target.value)}
+                      placeholder={cliKind === "custom" ? "--file {pdf} --prompt-file {prompt_file}" : ""}
+                    />
+                  </label>
+                  <div className="agent-two-col">
+                    <label className="agent-field">
+                      <span>Markup Author</span>
+                      <input value={author} onChange={(e) => setAuthor(e.target.value)} placeholder="AI Agent" />
+                    </label>
+                    <label className="agent-field">
+                      <span>Markup Layer</span>
+                      <input
+                        value={defaultLayer}
+                        onChange={(e) => setDefaultLayer(e.target.value)}
+                        placeholder="AI Review"
+                      />
+                    </label>
+                  </div>
+                </div>
+              </details>
             </div>
           )}
 
           {connectTab === "terminal" && (
             <div className="agent-setup-body">
-              <div className="agent-hint">
-                Let external terminal agents (Claude Code, Antigravity, Codex, Gemini CLI, Cursor) read PDFs, read existing markups, zoom into drawing regions with a coordinate grid, and write native foenixPDF markups directly from your CLI.
+              <div className="agent-guide-card">
+                <div className="agent-guide-title">Work from your terminal agent</div>
+                <div className="agent-guide-text">
+                  Use this if you prefer running Claude Code, Antigravity, Codex, Gemini CLI, or Cursor in your own terminal and want it to read and mark up PDFs directly.
+                </div>
               </div>
 
-              <div className="agent-section-label">1. Install Agent Skill (Automatic Instructions)</div>
+              <div className="agent-step-head">
+                <span className="agent-step-num">1</span>
+                <span className="agent-step-title">Install Automatic Agent Instructions</span>
+              </div>
+              <div className="agent-hint">
+                Installs the foenixPDF skill into your local CLI directories so your terminal agent automatically knows how to inspect pages, read existing markups, and add native markups.
+              </div>
               <button className="mini-btn agent-primary-btn" onClick={() => void handleInstallSkills()}>
                 Install foenixPDF Skill for All Local CLIs
               </button>
               {skillMsg && <div className="agent-notice ok">{skillMsg}</div>}
 
-              <div className="agent-section-label">2. MCP Server (stdio)</div>
+              <div className="agent-step-head">
+                <span className="agent-step-num">2</span>
+                <span className="agent-step-title">Connect via MCP (Optional)</span>
+              </div>
               <div className="agent-row">
                 <button
                   className="mini-btn"
@@ -505,7 +846,7 @@ export function AgentPanel() {
                     )
                   }
                 >
-                  Copy MCP JSON Config
+                  Copy MCP JSON
                 </button>
                 <button
                   className="mini-btn"
@@ -523,28 +864,33 @@ export function AgentPanel() {
                 )}
               </pre>
 
-              <div className="agent-section-label">3. Direct CLI Commands</div>
-              <pre className="agent-code">
-                {[
-                  `"${guideInfo?.exePath ?? "foenixpdf"}" agent info file.pdf`,
-                  `"${guideInfo?.exePath ?? "foenixpdf"}" agent markups file.pdf`,
-                  `"${guideInfo?.exePath ?? "foenixpdf"}" agent render file.pdf --page 0 --out p1.png`,
-                  `"${guideInfo?.exePath ?? "foenixpdf"}" agent add file.pdf --json '[...]'`,
-                ].join("\n")}
-              </pre>
+              <details className="agent-advanced">
+                <summary>Direct CLI Examples &amp; Local HTTP MCP Bridge</summary>
+                <div className="agent-advanced-body">
+                  <div className="agent-section-label">Direct CLI Commands</div>
+                  <pre className="agent-code">
+                    {[
+                      `"${guideInfo?.exePath ?? "foenixpdf"}" agent info file.pdf`,
+                      `"${guideInfo?.exePath ?? "foenixpdf"}" agent markups file.pdf`,
+                      `"${guideInfo?.exePath ?? "foenixpdf"}" agent render file.pdf --page 0 --out p1.png`,
+                      `"${guideInfo?.exePath ?? "foenixpdf"}" agent add file.pdf --json '[...]'`,
+                    ].join("\n")}
+                  </pre>
 
-              <div className="agent-section-label">4. Local HTTP MCP Bridge (Optional)</div>
-              <div className="agent-row">
-                <button className="mini-btn" style={{ flex: 1 }} onClick={() => void handleToggleLocalApi()}>
-                  {httpApi.running ? "Stop Local MCP HTTP Server" : "Start Local MCP HTTP Server"}
-                </button>
-              </div>
-              {httpApi.running && httpApi.url && (
-                <div className="agent-notice ok">
-                  <div>URL: <code>{httpApi.url}/api/mcp</code></div>
-                  <div>Token: <code>{httpApi.token}</code></div>
+                  <div className="agent-section-label">Local HTTP MCP Server</div>
+                  <div className="agent-row">
+                    <button className="mini-btn" style={{ flex: 1 }} onClick={() => void handleToggleLocalApi()}>
+                      {httpApi.running ? "Stop Local MCP HTTP Server" : "Start Local MCP HTTP Server"}
+                    </button>
+                  </div>
+                  {httpApi.running && httpApi.url && (
+                    <div className="agent-notice ok">
+                      <div>URL: <code>{httpApi.url}/api/mcp</code></div>
+                      <div>Token: <code>{httpApi.token}</code></div>
+                    </div>
+                  )}
                 </div>
-              )}
+              </details>
             </div>
           )}
         </div>
@@ -707,7 +1053,7 @@ export function AgentPanel() {
                   placeholder={
                     configured
                       ? `Ask ${activeConnectionLabel()} to review, read markups, or mark up this PDF… (Enter to send)`
-                      : "Click Connect above to choose an API provider or local subscription CLI…"
+                      : "Click Settings above to connect an API provider or local subscription CLI…"
                   }
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={(e) => {

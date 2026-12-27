@@ -130,7 +130,15 @@ pub struct AgentProviderConfig {
     pub api_key: String,
     #[serde(default)]
     pub base_url: Option<String>,
+    #[serde(default)]
     pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModelOption {
+    pub id: String,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -948,6 +956,254 @@ pub async fn agent_test_provider(config: AgentProviderConfig) -> Result<Value, S
         "model": config.model,
         "reply": resp.text.trim(),
     }))
+}
+
+fn is_non_chat_model_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    [
+        "embedding",
+        "embed-",
+        "whisper",
+        "tts-",
+        "-tts",
+        "dall-e",
+        "moderation",
+        "babbage",
+        "davinci",
+        "transcribe",
+        "realtime",
+        "sora",
+        "imagen",
+        "veo-",
+        "lyria",
+        "aqa",
+        "audio-preview",
+        "computer-use",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn parse_google_models_response(v: &Value) -> Vec<ProviderModelOption> {
+    let mut out = Vec::new();
+    let Some(arr) = v.get("models").and_then(|m| m.as_array()) else {
+        return out;
+    };
+    let mut seen = std::collections::HashSet::new();
+    for item in arr {
+        let supports_gen = item
+            .get("supportedGenerationMethods")
+            .and_then(|m| m.as_array())
+            .map(|methods| methods.iter().any(|m| m.as_str() == Some("generateContent")))
+            .unwrap_or(false);
+        if !supports_gen {
+            continue;
+        }
+        let Some(raw_name) = item.get("name").and_then(|n| n.as_str()) else {
+            continue;
+        };
+        let id = raw_name.trim().trim_start_matches("models/").to_string();
+        if id.is_empty() || is_non_chat_model_id(&id) || !seen.insert(id.clone()) {
+            continue;
+        }
+        let display = item
+            .get("displayName")
+            .and_then(|d| d.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&id);
+        let label = if display.eq_ignore_ascii_case(&id) {
+            id.clone()
+        } else {
+            format!("{display} ({id})")
+        };
+        out.push(ProviderModelOption { id, label });
+    }
+    out.sort_by(|a, b| {
+        let rank = |id: &str| -> u8 {
+            if id.starts_with("gemini-3") {
+                0
+            } else if id.starts_with("gemini-2.5") {
+                1
+            } else if id.starts_with("gemini-2.0") {
+                2
+            } else if id.starts_with("gemini-") {
+                3
+            } else {
+                4
+            }
+        };
+        rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.id.cmp(&b.id))
+    });
+    out
+}
+
+fn parse_openai_or_anthropic_models_response(provider: &str, v: &Value) -> Vec<ProviderModelOption> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let items = v
+        .get("data")
+        .and_then(|d| d.as_array())
+        .or_else(|| v.get("models").and_then(|m| m.as_array()));
+    let Some(arr) = items else {
+        return out;
+    };
+    for item in arr {
+        let Some(id) = item
+            .get("id")
+            .or_else(|| item.get("name"))
+            .and_then(|n| n.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if provider != "custom" && is_non_chat_model_id(id) {
+            continue;
+        }
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        let display = item
+            .get("display_name")
+            .or_else(|| item.get("name"))
+            .and_then(|d| d.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(id));
+        let label = match display {
+            Some(d) => format!("{d} ({id})"),
+            None => id.to_string(),
+        };
+        out.push(ProviderModelOption {
+            id: id.to_string(),
+            label,
+        });
+    }
+    if provider == "openrouter" {
+        out.sort_by(|a, b| {
+            let rank = |id: &str| -> u8 {
+                if id.starts_with("anthropic/") {
+                    0
+                } else if id.starts_with("google/") {
+                    1
+                } else if id.starts_with("openai/") {
+                    2
+                } else if id.starts_with("x-ai/") {
+                    3
+                } else if id.starts_with("qwen/") || id.starts_with("meta-llama/") || id.starts_with("deepseek/") {
+                    4
+                } else {
+                    5
+                }
+            };
+            rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.id.cmp(&b.id))
+        });
+        out.truncate(250);
+    } else if provider == "openai" {
+        out.sort_by(|a, b| {
+            let rank = |id: &str| -> u8 {
+                if id.starts_with("gpt-5") {
+                    0
+                } else if id.starts_with("gpt-4.1") {
+                    1
+                } else if id.starts_with("gpt-4o") {
+                    2
+                } else if id.starts_with("o4") || id.starts_with("o3") || id.starts_with("o1") {
+                    3
+                } else if id.starts_with("gpt-") {
+                    4
+                } else {
+                    5
+                }
+            };
+            rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.id.cmp(&b.id))
+        });
+    } else if provider != "anthropic" {
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+    out
+}
+
+/// Fetch live available chat/vision models from the selected provider so users
+/// can pick from a dropdown instead of memorizing model IDs.
+#[tauri::command]
+pub async fn agent_list_models(config: AgentProviderConfig) -> Result<Vec<ProviderModelOption>, String> {
+    let prov = config.provider.to_lowercase();
+    if prov != "custom" && config.api_key.trim().is_empty() {
+        return Err(format!("Paste your {} API key first to load available models.", config.provider));
+    }
+    let client = http_client()?;
+    let custom_base = config
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/'));
+
+    let (url, rb) = match prov.as_str() {
+        "google" | "gemini" => {
+            let base = custom_base.unwrap_or("https://generativelanguage.googleapis.com/v1beta");
+            let url = format!("{base}/models?pageSize=100");
+            let rb = client.get(&url).header("x-goog-api-key", config.api_key.trim());
+            (url, rb)
+        }
+        "anthropic" | "claude" => {
+            let base = custom_base
+                .unwrap_or("https://api.anthropic.com")
+                .trim_end_matches("/v1/messages")
+                .trim_end_matches("/v1");
+            let url = format!("{base}/v1/models?limit=100");
+            let rb = client
+                .get(&url)
+                .header("x-api-key", config.api_key.trim())
+                .header("anthropic-version", "2023-06-01");
+            (url, rb)
+        }
+        "openai" | "grok" | "xai" | "openrouter" | "custom" => {
+            let default_base = match prov.as_str() {
+                "grok" | "xai" => "https://api.x.ai/v1",
+                "openrouter" => "https://openrouter.ai/api/v1",
+                "custom" => "http://localhost:11434/v1",
+                _ => "https://api.openai.com/v1",
+            };
+            let base = custom_base
+                .unwrap_or(default_base)
+                .trim_end_matches("/chat/completions");
+            let url = format!("{base}/models");
+            let mut rb = client.get(&url);
+            if !config.api_key.trim().is_empty() {
+                rb = rb.bearer_auth(config.api_key.trim());
+            }
+            if prov == "openrouter" {
+                rb = rb
+                    .header("HTTP-Referer", "https://foenixpdf.local")
+                    .header("X-Title", "foenixPDF");
+            }
+            (url, rb)
+        }
+        other => return Err(format!("unsupported provider: '{other}'")),
+    };
+
+    let resp = rb
+        .send()
+        .await
+        .map_err(|e| format!("could not reach {url}: {e}"))?;
+    let status = resp.status();
+    let txt = resp.text().await.map_err(|e| format!("read response: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("HTTP {} from {}: {}", status.as_u16(), config.provider, truncate_err(&txt)));
+    }
+    let v: Value = serde_json::from_str(&txt)
+        .map_err(|e| format!("invalid JSON from {}: {e}", config.provider))?;
+
+    let models = match prov.as_str() {
+        "google" | "gemini" => parse_google_models_response(&v),
+        _ => parse_openai_or_anthropic_models_response(&prov, &v),
+    };
+    if models.is_empty() {
+        return Err("Provider returned no compatible chat/vision models.".into());
+    }
+    Ok(models)
 }
 
 // =============================================================================
@@ -2633,5 +2889,85 @@ mod tests {
             .unwrap_err();
             assert!(err.contains("API key is required"), "{prov}: {err}");
         }
+    }
+
+    #[test]
+    fn list_models_parses_and_filters_providers() {
+        // Google Gemini: keeps generateContent models, strips `models/`, drops embeddings/imagen
+        let (gem_url, _gem_rx) = spawn_mock_http(
+            "200 OK",
+            json!({
+                "models": [
+                    { "name": "models/text-embedding-004", "displayName": "Text Embedding", "supportedGenerationMethods": ["embedContent"] },
+                    { "name": "models/imagen-3.0-generate-002", "displayName": "Imagen 3", "supportedGenerationMethods": ["generateContent"] },
+                    { "name": "models/gemini-2.0-flash", "displayName": "Gemini 2.0 Flash", "supportedGenerationMethods": ["generateContent"] },
+                    { "name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro", "supportedGenerationMethods": ["generateContent"] }
+                ]
+            }),
+        );
+        let gem_models = tauri::async_runtime::block_on(agent_list_models(AgentProviderConfig {
+            provider: "google".into(),
+            api_key: "AIza-test".into(),
+            base_url: Some(gem_url),
+            model: String::new(),
+        }))
+        .unwrap();
+        let gem_ids: Vec<&str> = gem_models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(gem_ids, vec!["gemini-2.5-pro", "gemini-2.0-flash"]);
+        assert_eq!(gem_models[0].label, "Gemini 2.5 Pro (gemini-2.5-pro)");
+
+        // Anthropic: reads data[].id + display_name
+        let (ant_url, _ant_rx) = spawn_mock_http(
+            "200 OK",
+            json!({
+                "data": [
+                    { "id": "claude-sonnet-4-5", "display_name": "Claude Sonnet 4.5" },
+                    { "id": "claude-haiku-4-5", "display_name": "Claude Haiku 4.5" }
+                ]
+            }),
+        );
+        let ant_models = tauri::async_runtime::block_on(agent_list_models(AgentProviderConfig {
+            provider: "anthropic".into(),
+            api_key: "sk-ant".into(),
+            base_url: Some(ant_url),
+            model: String::new(),
+        }))
+        .unwrap();
+        assert_eq!(ant_models.len(), 2);
+        assert_eq!(ant_models[0].id, "claude-sonnet-4-5");
+        assert_eq!(ant_models[0].label, "Claude Sonnet 4.5 (claude-sonnet-4-5)");
+
+        // OpenAI: drops whisper/embedding/tts, prioritizes gpt-5 / gpt-4.1
+        let (oai_url, _oai_rx) = spawn_mock_http(
+            "200 OK",
+            json!({
+                "data": [
+                    { "id": "whisper-1" },
+                    { "id": "text-embedding-3-large" },
+                    { "id": "gpt-4o" },
+                    { "id": "gpt-5" },
+                    { "id": "gpt-4.1" }
+                ]
+            }),
+        );
+        let oai_models = tauri::async_runtime::block_on(agent_list_models(AgentProviderConfig {
+            provider: "openai".into(),
+            api_key: "sk-test".into(),
+            base_url: Some(oai_url),
+            model: String::new(),
+        }))
+        .unwrap();
+        let oai_ids: Vec<&str> = oai_models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(oai_ids, vec!["gpt-5", "gpt-4.1", "gpt-4o"]);
+
+        // Missing API key returns friendly error for cloud providers
+        let err = tauri::async_runtime::block_on(agent_list_models(AgentProviderConfig {
+            provider: "google".into(),
+            api_key: "".into(),
+            base_url: None,
+            model: String::new(),
+        }))
+        .unwrap_err();
+        assert!(err.contains("API key"), "{err}");
     }
 }

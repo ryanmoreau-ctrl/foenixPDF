@@ -326,6 +326,7 @@ pub fn run() {
             agent_cli::agent_install_skills,
             agent_bridge::agent_llm_turn,
             agent_bridge::agent_test_provider,
+            agent_bridge::agent_list_models,
             agent_bridge::agent_detect_clis,
             agent_bridge::agent_run_cli,
             agent_bridge::agent_cancel_cli,

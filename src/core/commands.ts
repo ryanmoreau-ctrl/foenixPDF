@@ -1579,6 +1579,15 @@ export async function agentTestProvider(config: AgentProviderConfig): Promise<{
   return invoke("agent_test_provider", { config });
 }
 
+export interface ProviderModelOption {
+  id: string;
+  label: string;
+}
+
+export async function agentListModels(config: AgentProviderConfig): Promise<ProviderModelOption[]> {
+  return invoke("agent_list_models", { config });
+}
+
 export async function agentDetectClis(): Promise<DetectedCli[]> {
   return invoke("agent_detect_clis");
 }
