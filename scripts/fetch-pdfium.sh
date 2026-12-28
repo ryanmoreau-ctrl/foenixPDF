@@ -3,8 +3,8 @@
 # Fetch the PDFium shared library the viewport renders with (src-tauri/src/render.rs).
 #
 #   scripts/fetch-pdfium.sh            the platform this runs on
-#   scripts/fetch-pdfium.sh mac-univ   a named one: linux-x64, linux-arm64,
-#                                      win-x64, win-arm64, mac-univ
+#   scripts/fetch-pdfium.sh mac-arm64  a named one: linux-x64, linux-arm64,
+#                                      win-x64, win-arm64, mac-arm64, mac-x64, mac-univ
 #
 # Prebuilt binaries from https://github.com/bblanchon/pdfium-binaries, pinned to
 # one Chromium build so every platform renders with the same engine. Unpacked to
@@ -27,7 +27,8 @@ if [[ -z "$plat" ]]; then
   case "$(uname -s)-$(uname -m)" in
     Linux-x86_64)               plat=linux-x64 ;;
     Linux-aarch64)              plat=linux-arm64 ;;
-    Darwin-*)                   plat=mac-univ ;;
+    Darwin-arm64)               plat=mac-arm64 ;;
+    Darwin-x86_64)              plat=mac-x64 ;;
     MINGW*-x86_64|MSYS*-x86_64|CYGWIN*-x86_64) plat=win-x64 ;;
     MINGW*-aarch64|MSYS*-aarch64) plat=win-arm64 ;;
     *) echo "fetch-pdfium: unknown platform $(uname -s)-$(uname -m); name one" >&2; exit 1 ;;
